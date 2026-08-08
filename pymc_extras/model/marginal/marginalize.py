@@ -25,6 +25,7 @@ from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.graph.traversal import ancestors, apply_ancestors
 from pytensor.tensor import TensorVariable
+from pytensor.xtensor.type import XTensorType
 
 # Importing the distributions package registers the strategy rewrites
 # (enumerable, laplace, normal) into marginal_ir_rewrites_db.
@@ -46,6 +47,7 @@ from pymc_extras.model.marginal.rewrites import (
     MarginalMarker,
     MarginalSubgraph,
     OuterMarginalSubgraph,
+    XTensorMarginalSubgraph,
     local_unmarginalize,
     marginalize_rewrites_db,
 )
@@ -132,8 +134,14 @@ def _replace_marginal_subgraph(
         n_dependent_rvs=len(dependent_rvs),
         marginalized_name=rv_to_marginalize.name,
         marginalized_dims=rv_to_marginalize.owner.op.dims,
+        marginalized_xtensor_dims=raw_marg.type.dims
+        if isinstance(raw_marg.type, XTensorType)
+        else None,
         **kwargs,
     )
+    # Resolve nested markers first, then lower xtensor variables, then match a strategy.
+    if any(isinstance(out.type, XTensorType) for out in subgraph_outputs):
+        op = XTensorMarginalSubgraph(op)
     if any(isinstance(node.op, MarginalMarker) for node in subgraph_nodes):
         op = OuterMarginalSubgraph(op)
 

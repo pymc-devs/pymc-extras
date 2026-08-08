@@ -28,6 +28,10 @@ class MarginalRV(OpFromGraph, MeasurableOp):
     number of dependent RVs, are stored explicitly (``marginalized_name``,
     ``marginalized_dims``, ``n_dependent_rvs``) because pytensor makes no
     guarantee that variable names/metadata survive cloning and rewrites.
+
+    ``marginalized_dims`` records the model's dimension labels, which ordinary tensors can
+    also have. ``marginalized_xtensor_dims`` records the original XTensor axes of the removed
+    variable for recovery, or ``None`` for a plain tensor. Dependents keep their own casts.
     """
 
     def __init__(
@@ -36,11 +40,13 @@ class MarginalRV(OpFromGraph, MeasurableOp):
         marginalized_name: str,
         marginalized_dims,
         n_dependent_rvs: int,
+        marginalized_xtensor_dims: tuple[str, ...] | None = None,
         **kwargs,
     ) -> None:
         self.marginalized_name = marginalized_name
         self.marginalized_dims = marginalized_dims
         self.n_dependent_rvs = n_dependent_rvs
+        self.marginalized_xtensor_dims = marginalized_xtensor_dims
         super().__init__(*args, **kwargs)
 
     def __eq__(self, other):
@@ -50,6 +56,7 @@ class MarginalRV(OpFromGraph, MeasurableOp):
             super().__eq__(other)
             and self.marginalized_name == other.marginalized_name
             and self.marginalized_dims == other.marginalized_dims
+            and self.marginalized_xtensor_dims == other.marginalized_xtensor_dims
             and self.n_dependent_rvs == other.n_dependent_rvs
         )
 
@@ -64,6 +71,20 @@ class MarginalRV(OpFromGraph, MeasurableOp):
             if isinstance(node.op, MarginalRV):
                 names.extend(node.op.enclosed_marginalized_names)
         return tuple(names)
+
+    @property
+    def supp_axes(self) -> tuple[tuple[int, ...], ...] | None:
+        """For each output, which of its axes this op's density is over.
+
+        `pymc` reads this to give a deferred density term its shape, and to label it when the
+        variable carries dims. It is the `support_axes` the strategies already derive from their
+        dims_connections, with an entry prepended for the marginalized variable, which has no
+        value. None when a strategy did not derive them, which reads as "not declared".
+        """
+        support_axes = getattr(self, "support_axes", None)
+        if support_axes is None:
+            return None
+        return ((), *(tuple(axes) for axes in support_axes))
 
 
 @_support_point.register(MarginalRV)

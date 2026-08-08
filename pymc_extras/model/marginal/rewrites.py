@@ -6,7 +6,9 @@ from pytensor.graph import Apply, Op, node_rewriter
 from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting.db import EquilibriumDB, SequenceDB
 from pytensor.graph.traversal import ancestors, graph_inputs, walk
+from pytensor.xtensor.basic import tensor_from_xtensor, xtensor_from_tensor
 
+from pymc_extras.model.marginal.dims import lower_marginal_subgraph
 from pymc_extras.model.marginal.distributions.core import MarginalRV, inline_ofg_outputs
 
 
@@ -46,9 +48,12 @@ DEFAULT_MINIMIZER_KWARGS = {"method": "L-BFGS-B", "optimizer_kwargs": {"tol": 1e
 class MarginalStrategyMarker(MarginalMarker):
     """Specify which marginalization to perform on a tensor subgraph."""
 
-    def __init__(self, n_dependent_rvs, marginalized_name, marginalized_dims):
+    def __init__(
+        self, n_dependent_rvs, marginalized_name, marginalized_dims, marginalized_xtensor_dims=None
+    ):
         self.marginalized_name = marginalized_name
         self.marginalized_dims = marginalized_dims
+        self.marginalized_xtensor_dims = marginalized_xtensor_dims
         super().__init__(n_dependent_rvs)
 
 
@@ -81,6 +86,16 @@ class OuterMarginalSubgraph(MarginalMarkerWrapper):
     """Wait for all marginalizations inside this subgraph to resolve."""
 
 
+class XTensorMarginalSubgraph(MarginalMarkerWrapper):
+    """Lower xtensor variables to ordinary tensors before matching a strategy."""
+
+
+@node_rewriter(tracks=[XTensorMarginalSubgraph])
+def local_lower_marginal_subgraph(fgraph, node):
+    """Lower the marker's subgraph before making it available to a strategy."""
+    return lower_marginal_subgraph(node)
+
+
 def build_marginal_rv(node, rv_type, *, ofg_inputs=None, **kwargs):
     """Resolve a marker, carrying its metadata and RNG updates into the MarginalRV."""
     op = node.op
@@ -92,6 +107,7 @@ def build_marginal_rv(node, rv_type, *, ofg_inputs=None, **kwargs):
         marginalized_name=op.marginalized_name,
         marginalized_dims=op.marginalized_dims,
         n_dependent_rvs=op.n_dependent_rvs,
+        marginalized_xtensor_dims=op.marginalized_xtensor_dims,
         **kwargs,
     )
     return typed_op(*inputs, return_list=True)[: len(node.outputs)]
@@ -105,13 +121,22 @@ def local_unmarginalize(fgraph, node):
     dependent_rvs = list(all_outputs[1 : 1 + n_dep])
     rngs = list(all_outputs[1 + n_dep :])
 
+    # For a dims model the inner graph was lowered to tensors, so the recovered variable comes
+    # out as one. Cast it back, or the model would silently get its variable back without dims.
+    xtensor_dims = node.op.marginalized_xtensor_dims
+    model_var = (
+        unmarginalized_rv
+        if xtensor_dims is None
+        else xtensor_from_tensor(unmarginalized_rv, dims=xtensor_dims)
+    )
+
     # Variable names are not preserved reliably through cloning/rewrites;
     # restore the model variable name from the op metadata.
-    unmarginalized_rv.name = node.op.marginalized_name
-    value = unmarginalized_rv.clone()
+    model_var.name = node.op.marginalized_name
+    value = model_var.clone()
     transform = None
     unmarginalized_free_rv = model_free_rv(
-        unmarginalized_rv, value, transform, node.op.marginalized_name, *node.op.marginalized_dims
+        model_var, value, transform, node.op.marginalized_name, *node.op.marginalized_dims
     )
 
     # Restore the model-variable output that was dropped when the variable was
@@ -119,23 +144,31 @@ def local_unmarginalize(fgraph, node):
     # import_missing imports the new value variable as an input.
     fgraph.add_output(unmarginalized_free_rv, reason="unmarginalize", import_missing=True)
 
-    # Pin already-built model-var wrappers (opaque ModelValuedVar) as boundaries so
-    # graph_replace does not clone their subgraphs, otherwise a shared upstream RV
-    # they wrap (e.g. a previously unmarginalized parent) gets duplicated.
+    # The dependents must be rewired onto the recovered *valued* variable, or they would keep
+    # drawing their own copy of it. For a dims model they are lowered tensors, so they take its
+    # tensor view -- replacing them with the xtensor model variable would match nothing.
+    recovered = (
+        unmarginalized_free_rv
+        if xtensor_dims is None
+        else tensor_from_xtensor(unmarginalized_free_rv)
+    )
+
+    # Pin existing model variables to avoid cloning shared upstream RVs.
     pinned = {
         a: a
         for a in ancestors(dependent_rvs)
         if a.owner is not None and isinstance(a.owner.op, ModelValuedVar)
     }
-    dependent_rvs = graph_replace(
-        dependent_rvs, {**pinned, unmarginalized_rv: unmarginalized_free_rv}
-    )
+    dependent_rvs = graph_replace(dependent_rvs, {**pinned, unmarginalized_rv: recovered})
 
-    return [unmarginalized_free_rv, *dependent_rvs, *rngs]
+    # The marginalized output has no clients (it was dropped when the variable was
+    # marginalized), but the replacement still has to match the node's output type.
+    return [recovered, *dependent_rvs, *rngs]
 
 
 marginal_ir_rewrites_db = EquilibriumDB()
 marginal_ir_rewrites_db.name = "marginal_ir_rewrites_db"
+marginal_ir_rewrites_db.register("lower_marginal_subgraph", local_lower_marginal_subgraph, "basic")
 # The strategy-specific rewrites (finite discrete, Laplace, Normal-Normal)
 # live next to their MarginalRV subclasses in ``distributions/`` and register
 # themselves here on import.
@@ -255,6 +288,7 @@ def remarginalize_absorbed_dependent(fgraph, node):
         n_dependent_rvs=len(deps_inlined),
         marginalized_name=marg_rv_op.marginalized_name,
         marginalized_dims=marg_rv_op.marginalized_dims,
+        marginalized_xtensor_dims=marg_rv_op.marginalized_xtensor_dims,
         **outer_op_kwargs,
     )
     outer_outs = OuterMarginalSubgraph(outer_ms)(*outer_subgraph, *outer_boundary, return_list=True)
