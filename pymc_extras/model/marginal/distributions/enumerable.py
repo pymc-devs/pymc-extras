@@ -81,7 +81,8 @@ def dummy_logps(op, values) -> tuple[TensorVariable, ...]:
     The joint logp of a MarginalRV cannot be split across its dependents, so it is all assigned
     to the first value and the rest get a placeholder. Each carries the shape a real term would
     have -- the value's shape minus the axes its logp reduces -- rather than a bare scalar, so
-    that callers can reason about the term's shape without special-casing the placeholder.
+    that callers can reason about the term's shape (and, for dims models, label its dims)
+    without special-casing the placeholder.
     """
     if len(values) < 2:
         return ()

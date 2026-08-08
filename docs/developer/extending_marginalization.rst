@@ -12,6 +12,7 @@ Their graph-level counterparts (``marginalize_fgraph``, ``unmarginalize_fgraph``
 can be composed without converting back to a model between operations.
 
 ``rewrites.py`` defines the markers and the rewrite database.
+``dims.py`` handles xtensor variables.
 Each module under ``distributions/`` implements a strategy, including its ``MarginalRV`` subclass,
 the rewrite that recognizes it, its logp and optionally its conditional.
 
@@ -44,11 +45,12 @@ A ``MarginalStrategyMarker`` describes **which marginalization to perform**.
 ``LaplaceMarginalSubgraph`` requests a Laplace approximation.
 
 A ``MarginalMarkerWrapper`` describes **what must happen first**.
-In the example above, the marker for ``x`` waits for the marginalization of ``z``.
+For example, if ``x``, ``z`` and ``y`` are xtensor variables, the marker for ``x`` combines
+two prerequisites with the default strategy selection.
 
 .. code-block:: python
 
-   OuterMarginalSubgraph(MarginalSubgraph(...))
+   OuterMarginalSubgraph(XTensorMarginalSubgraph(MarginalSubgraph(...)))
 
 Only the outermost marker in this expression is an Op in the graph.
 Each wrapper stores the next marker in ``wrapped_marker``.
@@ -56,11 +58,15 @@ After canonicalization, the rewrites in ``marginal_ir_rewrites_db`` process the 
 order encoded by the markers.
 
 1. ``OuterMarginalSubgraph`` waits until the marker for ``z`` has become a ``MarginalRV``.
-   It then exposes ``MarginalSubgraph`` on the same inputs.
-2. A strategy recognizes the distribution of ``x`` and calls ``build_marginal_rv``.
+   It then exposes ``XTensorMarginalSubgraph`` on the same inputs.
+2. ``XTensorMarginalSubgraph`` clones the subgraph up to its boundary and lowers
+   xtensor variables to ordinary tensors.
+   It applies ``MarginalSubgraph`` to those tensors and casts the outputs back to
+   xtensor variables with their original dimensions.
+3. A strategy recognizes the distribution of ``x`` and calls ``build_marginal_rv``.
    This collects the RNG updates and builds a typed ``MarginalRV`` with the model metadata needed for recovery.
 
-A subgraph with no nested marginalizations starts at step 2.
+A plain tensor subgraph with no nested marginalizations starts at step 3.
 If any marker remains after rewriting, ``marginalize`` raises ``NotImplementedError``.
 
 What a resolved marginal represents
