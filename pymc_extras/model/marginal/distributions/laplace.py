@@ -216,7 +216,7 @@ def laplace_marginal(fgraph, node):
 
     # Q was appended as the last boundary input and is kept as a dummy input
     # of the OpFromGraph (popped again by the logp implementation)
-    inputs, outputs = extract_marginal_subgraph(node)
+    inputs, outer_inputs, outputs = extract_marginal_subgraph(node)
 
     # Q may coincide with another boundary input (e.g. Q=tau where tau is also a
     # parameter of the marginalized RV). OpFromGraph requires distinct inputs, and
@@ -233,7 +233,7 @@ def laplace_marginal(fgraph, node):
         minimizer_kwargs=op.minimizer_kwargs,
     )
 
-    new_outputs = typed_op(*inputs)
+    new_outputs = typed_op(*outer_inputs)
     if not isinstance(new_outputs, list):
         new_outputs = list(new_outputs)
     return new_outputs[: len(node.outputs)]
