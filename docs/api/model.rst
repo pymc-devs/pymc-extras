@@ -24,3 +24,16 @@ Dims-aware API
    :toctree: ../generated/
 
    as_model
+
+Float precision
+---------------
+
+``model_to_float32`` recreates a model with every float64 variable cast to
+float32, so that it can be sampled in single precision.
+
+.. currentmodule:: pymc_extras.model.transforms
+.. autosummary::
+   :toctree: ../generated/
+
+   precision.model_to_float32
+   precision.model_to_float64
