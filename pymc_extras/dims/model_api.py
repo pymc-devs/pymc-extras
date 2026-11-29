@@ -1,10 +1,8 @@
 from functools import wraps
 from inspect import signature
 
-import pytensor.tensor as pt
-
 from pymc import Model
-from pymc.dims import Data
+from pymc.dims import Data, as_xtensor
 
 
 def as_model(*model_args, **model_kwargs):
@@ -60,9 +58,9 @@ def as_model(*model_args, **model_kwargs):
 
             with Model(*model_args, coords=coords, **model_kwargs) as m:
                 for name, v in ba.arguments.items():
-                    # Only wrap pm.Data around values pytensor can process
+                    # Only wrap pmd.Data around values that can be converted to xtensor
                     try:
-                        _ = pt.as_tensor_variable(v)
+                        _ = as_xtensor(v)
                         ba.arguments[name] = Data(name, v)
                     except (NotImplementedError, TypeError, ValueError):
                         pass
