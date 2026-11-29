@@ -684,7 +684,7 @@ class SimulationSmoother(Continuous):
         )
         filter_outputs = kalman_filter.build_graph(delta, *delta_matrices)
 
-        a_smooth_delta, _ = kalman_smoother.build_graph(delta, delta_matrices, filter_outputs)
+        a_smooth_delta, *_ = kalman_smoother.build_graph(delta, delta_matrices, filter_outputs)
 
         if T_static is not None:
             a_smooth_delta = pt.specify_shape(
