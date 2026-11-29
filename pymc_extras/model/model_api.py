@@ -46,6 +46,27 @@ def as_model(*model_args, **model_kwargs):
         m = basic_model(coords={"obs": ["a", "b"]})
         pm.sample(model=m)
 
+        # Logistic regression with data passed as function arguments
+        import numpy as np
+
+        x = np.random.normal(size=100)
+        y = np.random.binomial(1, 0.5, size=100)
+
+        @pmx.as_model()
+        def logistic_model(x, y):
+            alpha = pm.Normal("alpha")
+            beta = pm.Normal("beta")
+            p = pm.Deterministic("p", pm.math.sigmoid(alpha + beta * x))
+            pm.Bernoulli("obs", p=p, observed=y, shape=x.shape[0])
+
+        lm = logistic_model(x, y)
+        idata = pm.sample(model=lm)
+
+        # Out-of-sample posterior predictive on a new grid
+        x_grid = np.linspace(x.min(), x.max(), 250)
+        lm_grid = logistic_model(x_grid, y)
+        post_idata = pm.sample_posterior_predictive(idata, model=lm_grid)
+
     """
 
     def decorator(f):
