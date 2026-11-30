@@ -17,42 +17,67 @@ def as_model(*model_args, **model_kwargs):
 
     Examples
     --------
-    .. code:: python
+    Create a model with the standard PyMC context manager.
+
+    .. code-block:: python
+
+        import pymc as pm
+
+        with pm.Model(coords={"obs": ["a", "b"]}) as model:
+            pm.Normal("x", 0.0, 1.0, dims="obs")
+            pm.sample()
+
+    The same model can be defined with the decorator, passing coords when
+    decorating the function.
+
+    .. code-block:: python
 
         import pymc as pm
         import pymc.dims as pmd
         import pymc_extras as pmx
 
-        # The following are equivalent
 
-        # standard PyMC API with context manager
-        with pm.Model(coords={"obs": ["a", "b"]}) as model:
-            x = pm.Normal("x", 0., 1., dims="obs")
-            pm.sample()
-
-        # functional API using decorator
         @pmx.dims.as_model(coords={"obs": ["a", "b"]})
         def basic_model():
-            pmd.Normal("x", 0., 1., dims="obs")
+            pmd.Normal("x", 0.0, 1.0, dims="obs")
+
 
         m = basic_model()
         pm.sample(model=m)
 
-        # alternative way to use functional API
+    Alternatively, pass coords when calling the decorated function.
+
+    .. code-block:: python
+
+        import pymc as pm
+        import pymc.dims as pmd
+        import pymc_extras as pmx
+
+
         @pmx.dims.as_model()
         def basic_model():
-            pmd.Normal("x", 0., 1., dims="obs")
+            pmd.Normal("x", 0.0, 1.0, dims="obs")
+
 
         m = basic_model(coords={"obs": ["a", "b"]})
         pm.sample(model=m)
 
-        # Logistic regression with data passed as function arguments
+    Model data can be passed as function arguments. This example fits a logistic
+    regression and generates out-of-sample posterior predictive samples on a new
+    grid of the same size.
+
+    .. code-block:: python
+
         import numpy as np
+        import pymc as pm
+        import pymc.dims as pmd
+        import pymc_extras as pmx
         import xarray as xr
 
         coords = {"obs": np.arange(100)}
         x = xr.DataArray(np.random.normal(size=100), dims=("obs",))
         y = xr.DataArray(np.random.binomial(1, 0.5, size=100), dims=("obs",))
+
 
         @pmx.dims.as_model()
         def logistic_model(x, y):
@@ -61,10 +86,10 @@ def as_model(*model_args, **model_kwargs):
             p = pmd.Deterministic("p", pmd.math.sigmoid(alpha + beta * x))
             pmd.Bernoulli("y_obs", p=p, observed=y, dims="obs")
 
+
         lm = logistic_model(x, y, coords=coords)
         idata = pm.sample(model=lm)
 
-        # Out-of-sample posterior predictive on a new grid of the same size
         x_grid = xr.DataArray(np.linspace(x.values.min(), x.values.max(), 100), dims=("obs",))
         lm_grid = logistic_model(x_grid, y, coords=coords)
         post_idata = pm.sample_posterior_predictive(idata, model=lm_grid)
