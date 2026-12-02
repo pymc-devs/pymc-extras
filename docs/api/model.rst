@@ -12,3 +12,15 @@ interface, with saving and loading included.
 
    as_model
    model_builder.ModelBuilder
+
+Dims-aware API
+--------------
+
+``pymc_extras.dims.as_model`` is a variant of ``as_model`` that works with
+``pymc.dims`` distributions and wraps arguments with ``pymc.dims.Data``.
+
+.. currentmodule:: pymc_extras.dims
+.. autosummary::
+   :toctree: ../generated/
+
+   as_model
