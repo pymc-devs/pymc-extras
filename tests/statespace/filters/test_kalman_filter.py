@@ -31,6 +31,7 @@ from tests.statespace.test_utilities import (
     initialize_filter,
     make_test_inputs,
     nile_test_test_helper,
+    statsmodels_filter,
     statsmodels_loglike_obs,
 )
 
@@ -341,14 +342,17 @@ def loglike_test_matrices(obs_cov: str):
     return [a0, P0, c, d, T, Z, R, H, Q]
 
 
+filter_classes = {
+    "StandardFilter": StandardFilter,
+    "CholeskyFilter": SquareRootFilter,
+    "UnivariateFilter": UnivariateFilter,
+}
+
+
 @cache
 def get_loglike_function(filter_name: str, obs_cov: str) -> Callable:
     """Compile the per-timestep log-likelihood alone, which ``get_filter_function`` does not expose."""
-    filter_cls = {
-        "StandardFilter": StandardFilter,
-        "CholeskyFilter": SquareRootFilter,
-        "UnivariateFilter": UnivariateFilter,
-    }[filter_name]
+    filter_cls = filter_classes[filter_name]
 
     a0, P0, c, d, T, Z, R, H, Q = loglike_test_matrices(obs_cov)
 
@@ -385,6 +389,73 @@ def test_loglike_matches_statsmodels(filter_name, obs_cov, rng):
 
     assert_allclose(loglike(data), expected, atol=ATOL, rtol=RTOL)
     assert_allclose(loglike(np.nan_to_num(data, nan=MISSING_FILL)), expected, atol=ATOL, rtol=RTOL)
+
+
+def time_varying_test_model(time_varying_names, rng):
+    """
+    Draw a model whose matrices named in ``time_varying_names`` take a new value at every step.
+
+    ``p``, ``m`` and ``r`` all differ, so a matrix that reaches the filter in another's place breaks
+    the graph or changes the result. ``H`` is diagonal, which the univariate filter assumes.
+    """
+    p, m, r, n = 2, 4, 3, 10
+
+    def draw(*shape, scale=1.0):
+        return (scale * rng.normal(size=shape)).astype(floatX)
+
+    L = draw(n, r, r)
+    per_step = {  # in the filter's argument order: c, d, T, Z, R, H, Q
+        "state_intercept": draw(n, m, scale=0.1),
+        "obs_intercept": draw(n, p, scale=0.1),
+        "transition": draw(n, m, m, scale=0.3),
+        "design": draw(n, p, m),
+        "selection": draw(n, m, r),
+        "obs_cov": np.eye(p, dtype=floatX) * rng.uniform(0.5, 1.5, size=(n, 1, p)).astype(floatX),
+        "state_cov": L @ L.transpose(0, 2, 1) + np.eye(r, dtype=floatX),
+    }
+    matrices = [x if name in time_varying_names else x[0] for name, x in per_step.items()]
+
+    return draw(n, p), draw(m), np.eye(m, dtype=floatX), *matrices
+
+
+@pytest.mark.parametrize(
+    "time_varying_names",
+    [
+        ("selection",),
+        (
+            "state_intercept",
+            "obs_intercept",
+            "transition",
+            "design",
+            "selection",
+            "obs_cov",
+            "state_cov",
+        ),
+    ],
+    ids=["selection", "all"],
+)
+@pytest.mark.parametrize("filter_name", filter_names)
+def test_time_varying_matrices_match_statsmodels(filter_name, time_varying_names, rng):
+    """
+    Every filter uses each step's slice of the matrices declared time-varying, whichever those are.
+    A filter that unpacks its ``scan`` arguments in a fixed order breaks as soon as one matrix becomes
+    a sequence.
+
+    Regression test for https://github.com/pymc-devs/pymc-extras/issues/612
+    """
+    data, *matrices = time_varying_test_model(time_varying_names, rng)
+
+    data_var = pt.tensor(name="data", dtype=floatX, shape=(None, data.shape[1]))
+    kfilter = filter_classes[filter_name](time_varying_names=time_varying_names)
+    filtered_states, *_, ll_obs = kfilter.build_graph(
+        data_var, *[pt.as_tensor_variable(x) for x in matrices]
+    )
+    f = pytensor.function([data_var], [filtered_states, ll_obs])
+
+    expected = statsmodels_filter(data, *matrices)
+    actual_states, actual_ll_obs = f(data)
+    assert_allclose(actual_states, expected.filtered_state.T, atol=ATOL, rtol=RTOL)
+    assert_allclose(actual_ll_obs, expected.llf_obs, atol=ATOL, rtol=RTOL)
 
 
 def test_square_root_filter_takes_a_covariance_for_P0(rng):
