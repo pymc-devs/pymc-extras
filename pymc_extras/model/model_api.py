@@ -62,7 +62,8 @@ def as_model(*model_args, **model_kwargs):
         pm.sample(model=m)
 
     Model data can be passed as function arguments. This example fits a logistic
-    regression and generates out-of-sample posterior predictive samples on a new grid.
+    regression and then generates out-of-sample posterior predictive samples on a
+    new grid with new data of a different size.
 
     .. code-block:: python
 
@@ -85,8 +86,9 @@ def as_model(*model_args, **model_kwargs):
         lm = logistic_model(x, y)
         idata = pm.sample(model=lm)
 
-        x_grid = np.linspace(x.min(), x.max(), 250)
-        lm_grid = logistic_model(x_grid, y)
+        x_grid = np.linspace(x.min(), x.max(), 20)
+        y_grid = np.random.binomial(1, 0.5, size=20)
+        lm_grid = logistic_model(x_grid, y_grid)
         post_idata = pm.sample_posterior_predictive(idata, model=lm_grid)
 
     """
