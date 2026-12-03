@@ -36,11 +36,12 @@ def variable_expression(
     return var_expr
 
 
-def _extract_dim_value(var: SharedVariable | Constant) -> np.ndarray:
+def _extract_dim_value(var: Variable) -> np.ndarray:
     if isinstance(var, SharedVariable):
         return var.get_value(borrow=True)
-    else:
+    elif isinstance(var, Constant):
         return var.data
+    return var.eval(mode=Mode(linker="py", optimizer="fast_compile"))
 
 
 def dims_expression(model: Model, var: Variable) -> str:
