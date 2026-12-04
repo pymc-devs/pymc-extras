@@ -94,6 +94,31 @@ def test_marginalize_shared_dependent(sequential):
     assert recovered["z0"].type.dims == recovered["z1"].type.dims == ("trial",)
 
 
+def test_marginalize_multiple_dependents():
+    """The joint logp of several dependents cannot be split across them.
+
+    Deriving it per dependent silently computes the density of a subset, which is why this
+    asserts the joint against a reference rather than only that a logp comes out.
+    """
+    with pm.Model(coords=COORDS) as m:
+        idx = pmd.Categorical(
+            "idx", p=pmd.as_xtensor(P, dims=("cat",)), core_dims="cat", dims=("trial",)
+        )
+        pmd.Normal("y1", mu=idx * 2.0, sigma=1.0, dims=("obs", "trial"))
+        pmd.Normal("y2", mu=idx * 3.0, sigma=1.0, dims=("trial",))
+
+    with pm.Model(coords=COORDS) as ref:
+        ref_idx = pm.Categorical("idx", p=P, dims=("trial",))
+        pm.Normal("y1", mu=ref_idx * 2.0, sigma=1.0, dims=("obs", "trial"))
+        pm.Normal("y2", mu=ref_idx * 3.0, sigma=1.0, dims=("trial",))
+
+    point = {"y1": np.zeros((5, 3)), "y2": np.zeros(3)}
+    with pytest.warns(UserWarning, match="There are multiple dependent variables"):
+        got = marginalize(m, ["idx"]).compile_logp()(point)
+        expected = marginalize(ref, ["idx"]).compile_logp()(point)
+    np.testing.assert_allclose(got, expected)
+
+
 def test_marginalize_normal_normal():
     with pm.Model(coords=COORDS) as m:
         x = pmd.Normal("x", mu=0.0, sigma=1.0, dims=("trial",))
