@@ -666,14 +666,14 @@ class StandardFilter(BaseFilter):
         """
         v = y - (d + Z @ a)
         PZT = P.dot(Z.mT)
-        F = Z.dot(PZT) + stabilize(H, self.cov_jitter)
 
-        # A masked row of F holds only the stabilizing jitter, which log |F| would count as
-        # log(jitter). Put a one there instead; the gain and the innovation are zero on that row.
-        observed = pt.bitwise_not(nan_mask).astype(F.dtype)
-        F_scored = F * pt.outer(observed, observed) + pt.eye(dim_of(F, 0)) * (1 - observed)
+        # Z and H arrive with the missing rows zeroed, so F is a diagonal plus a term of rank at
+        # most k_states. A missing row gets a one on the diagonal rather than the jitter, which
+        # log |F| would count as log(jitter); the gain and the innovation are zero on that row.
+        observed = pt.bitwise_not(nan_mask).astype(P.dtype)
+        F = Z.dot(PZT) + H + pt.diag(observed * self.cov_jitter + (1 - observed))
 
-        F_chol = pt.linalg.cholesky(F_scored, lower=True)
+        F_chol = pt.linalg.cholesky(F, lower=True)
 
         K = pt.linalg.cho_solve((F_chol, True), PZT.mT).mT
 
@@ -683,10 +683,12 @@ class StandardFilter(BaseFilter):
             I_KZ = pt.eye(dim_of(a, 0)) - K @ Z
             P_filtered = quad_form_sym(I_KZ, P) + quad_form_sym(K, H)
         else:
-            # Equal to the Joseph form with unjittered H: the second jitter cancels the one inside
-            # K. It subtracts nearly equal terms, so it carries rounding error of order
-            # eps * ||P||, which can exceed Q and H.
-            P_filtered = P - quad_form_sym(K, stabilize(F, self.cov_jitter))
+            # Equal to the Joseph form with unjittered H, P - K (F + jitter) K^T, written through
+            # K F K^T = K Z P so that no k_endog x k_endog product is formed. It subtracts nearly
+            # equal terms, so it carries rounding error of order eps * ||P||, which can exceed Q
+            # and H.
+            KZP = K @ PZT.mT
+            P_filtered = P - 0.5 * (KZP + KZP.mT) - self.cov_jitter * K @ K.mT
 
         F_inv_v = pt.linalg.cho_solve((F_chol, True), v)
         inner_term = v.T @ F_inv_v
