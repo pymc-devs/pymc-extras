@@ -144,10 +144,10 @@ def get_sm_state_from_output_name(res, name):
         return getattr(sm_states, name[:-1]).reshape(-1, m, m)
 
 
-def statsmodels_loglike_obs(data, a0, P0, c, d, T, Z, R, H, Q):
+def statsmodels_filter(data, a0, P0, c, d, T, Z, R, H, Q):
     """
-    Filter ``data`` through statsmodels with the given matrices and return its per-timestep
-    log-likelihood, for use as a reference. Missing entries of ``data`` are marked with ``NaN``.
+    Filter ``data`` through statsmodels with the given matrices, for use as a reference. Missing
+    entries of ``data`` are marked with ``NaN``.
     """
     mod = sm.tsa.statespace.MLEModel(data, k_states=T.shape[0], k_posdef=Q.shape[0])
     mod.ssm["obs_intercept"] = np.expand_dims(d, -1)
@@ -159,7 +159,7 @@ def statsmodels_loglike_obs(data, a0, P0, c, d, T, Z, R, H, Q):
     mod.ssm["state_cov"] = Q
     mod.ssm.initialize_known(a0, P0)
 
-    return mod.ssm.filter().llf_obs
+    return mod.ssm.filter()
 
 
 def nile_test_test_helper(rng, n_missing=0):
