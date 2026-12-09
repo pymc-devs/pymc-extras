@@ -32,7 +32,6 @@ from tests.statespace.test_utilities import (
     make_test_inputs,
     nile_test_test_helper,
     statsmodels_filter,
-    statsmodels_loglike_obs,
 )
 
 floatX = pytensor.config.floatX
@@ -64,11 +63,13 @@ def get_filter_function(filter_name: str) -> Callable:
     return filter_func
 
 
-filter_names = [
-    "StandardFilter",
-    "CholeskyFilter",
-    "UnivariateFilter",
-]
+FILTER_CLASSES = {
+    "StandardFilter": StandardFilter,
+    "CholeskyFilter": SquareRootFilter,
+    "UnivariateFilter": UnivariateFilter,
+}
+
+filter_names = list(FILTER_CLASSES)
 
 output_names = [
     "filtered_states",
@@ -342,35 +343,27 @@ def loglike_test_matrices(obs_cov: str):
     return [a0, P0, c, d, T, Z, R, H, Q]
 
 
-filter_classes = {
-    "StandardFilter": StandardFilter,
-    "CholeskyFilter": SquareRootFilter,
-    "UnivariateFilter": UnivariateFilter,
-}
-
-
 @cache
 def get_loglike_function(filter_name: str, obs_cov: str) -> Callable:
     """Compile the per-timestep log-likelihood alone, which ``get_filter_function`` does not expose."""
-    filter_cls = filter_classes[filter_name]
-
     a0, P0, c, d, T, Z, R, H, Q = loglike_test_matrices(obs_cov)
 
     data = pt.tensor(name="data", dtype=floatX, shape=(None, LOGLIKE_TEST_K_ENDOG))
     matrices = [pt.as_tensor_variable(x) for x in [a0, P0, c, d, T, Z, R, H, Q]]
-    ll_obs = filter_cls().build_graph(data, *matrices)[-1]
+    ll_obs = FILTER_CLASSES[filter_name]().build_graph(data, *matrices)[-1]
 
     return pytensor.function([data], ll_obs)
 
 
-@pytest.mark.parametrize(
-    ("filter_name", "obs_cov"),
-    [
-        ("StandardFilter", "dense"),
-        ("UnivariateFilter", "diagonal"),
-        ("CholeskyFilter", "dense"),
-    ],
-)
+# The univariate filter reads only the diagonal of H.
+FILTER_OBS_COV = [
+    ("StandardFilter", "dense"),
+    ("UnivariateFilter", "diagonal"),
+    ("CholeskyFilter", "dense"),
+]
+
+
+@pytest.mark.parametrize(("filter_name", "obs_cov"), FILTER_OBS_COV)
 def test_loglike_matches_statsmodels(filter_name, obs_cov, rng):
     """
     Each timestep scores the observed components of ``y_t``, so the per-timestep log-likelihood must
@@ -385,10 +378,85 @@ def test_loglike_matches_statsmodels(filter_name, obs_cov, rng):
     data[11, :] = np.nan
 
     loglike = get_loglike_function(filter_name, obs_cov)
-    expected = statsmodels_loglike_obs(data, *loglike_test_matrices(obs_cov))
+    expected = statsmodels_filter(data, *loglike_test_matrices(obs_cov)).llf_obs
 
     assert_allclose(loglike(data), expected, atol=ATOL, rtol=RTOL)
     assert_allclose(loglike(np.nan_to_num(data, nan=MISSING_FILL)), expected, atol=ATOL, rtol=RTOL)
+
+
+@pytest.mark.parametrize(("filter_name", "obs_cov"), FILTER_OBS_COV)
+def test_observation_forecasts_match_statsmodels(filter_name, obs_cov, rng):
+    """
+    The one-step observation forecasts must match statsmodels at the observed components, with
+    several series. Missing components forecast zero, where statsmodels still forecasts them.
+    """
+    n = 20
+    data = rng.normal(size=(n, LOGLIKE_TEST_K_ENDOG)).astype(floatX)
+    data[3, 0] = np.nan
+    data[7, [0, 2]] = np.nan
+    data[11, :] = np.nan
+    observed = ~np.isnan(data)
+    both_observed = observed[:, :, None] & observed[:, None, :]
+
+    matrices = loglike_test_matrices(obs_cov)
+    symbolic_data = pt.tensor(dtype=floatX, shape=(None, LOGLIKE_TEST_K_ENDOG))
+    outputs = FILTER_CLASSES[filter_name]().build_graph(
+        symbolic_data, *[pt.as_tensor_variable(x) for x in matrices]
+    )
+    forecasts, forecast_covs = pytensor.function([symbolic_data], [outputs[2], outputs[5]])(data)
+
+    expected = statsmodels_filter(data, *matrices)
+    expected_covs = np.moveaxis(expected.forecasts_error_cov, -1, 0)
+
+    assert_allclose(forecasts[observed], expected.forecasts.T[observed], atol=ATOL, rtol=RTOL)
+    assert_allclose(forecasts[~observed], 0.0)
+    assert_allclose(
+        forecast_covs[both_observed], expected_covs[both_observed], atol=ATOL, rtol=RTOL
+    )
+
+
+def test_observation_forecasts_with_time_varying_matrices_match_statsmodels(rng):
+    """
+    With a time-varying ``Z`` and ``H``, each forecast must use that period's matrices and that
+    period's missing-data mask.
+    """
+    n = 20
+    data = rng.normal(size=(n, LOGLIKE_TEST_K_ENDOG)).astype(floatX)
+    data[3, 0] = np.nan
+    data[7, [0, 2]] = np.nan
+    data[11, :] = np.nan
+    observed = ~np.isnan(data)
+    both_observed = observed[:, :, None] & observed[:, None, :]
+
+    a0, P0, c, d, T, Z, R, H, Q = loglike_test_matrices("dense")
+    Z_varying = (Z + 0.3 * rng.normal(size=(n, *Z.shape))).astype(floatX)
+    H_varying = (H * np.linspace(0.5, 2.0, n)[:, None, None]).astype(floatX)
+
+    symbolic_data = pt.tensor(dtype=floatX, shape=(None, LOGLIKE_TEST_K_ENDOG))
+    matrices = [a0, P0, c, d, T, Z_varying, R, H_varying, Q]
+    outputs = StandardFilter(time_varying_names=["design", "obs_cov"]).build_graph(
+        symbolic_data, *[pt.as_tensor_variable(x) for x in matrices]
+    )
+    forecasts, forecast_covs = pytensor.function([symbolic_data], [outputs[2], outputs[5]])(data)
+
+    expected = statsmodels_filter(
+        data,
+        a0,
+        P0,
+        c,
+        d,
+        T,
+        np.moveaxis(Z_varying, 0, -1),
+        R,
+        np.moveaxis(H_varying, 0, -1),
+        Q,
+    )
+    expected_covs = np.moveaxis(expected.forecasts_error_cov, -1, 0)
+
+    assert_allclose(forecasts[observed], expected.forecasts.T[observed], atol=ATOL, rtol=RTOL)
+    assert_allclose(
+        forecast_covs[both_observed], expected_covs[both_observed], atol=ATOL, rtol=RTOL
+    )
 
 
 def time_varying_test_model(time_varying_names, rng):
@@ -446,13 +514,19 @@ def test_time_varying_matrices_match_statsmodels(filter_name, time_varying_names
     data, *matrices = time_varying_test_model(time_varying_names, rng)
 
     data_var = pt.tensor(name="data", dtype=floatX, shape=(None, data.shape[1]))
-    kfilter = filter_classes[filter_name](time_varying_names=time_varying_names)
+    kfilter = FILTER_CLASSES[filter_name](time_varying_names=time_varying_names)
     filtered_states, *_, ll_obs = kfilter.build_graph(
         data_var, *[pt.as_tensor_variable(x) for x in matrices]
     )
     f = pytensor.function([data_var], [filtered_states, ll_obs])
 
-    expected = statsmodels_filter(data, *matrices)
+    # statsmodels takes the time axis of a time-varying matrix last
+    core_ndims = (1, 2, 1, 1, 2, 2, 2, 2, 2)  # a0, P0, c, d, T, Z, R, H, Q
+    sm_matrices = [
+        np.moveaxis(x, 0, -1) if x.ndim > core_ndim else x
+        for x, core_ndim in zip(matrices, core_ndims, strict=True)
+    ]
+    expected = statsmodels_filter(data, *sm_matrices)
     actual_states, actual_ll_obs = f(data)
     assert_allclose(actual_states, expected.filtered_state.T, atol=ATOL, rtol=RTOL)
     assert_allclose(actual_ll_obs, expected.llf_obs, atol=ATOL, rtol=RTOL)

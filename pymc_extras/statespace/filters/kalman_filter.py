@@ -200,17 +200,92 @@ class BaseFilter(ABC):
         results = pytensor.scan(
             self.kalman_step,
             sequences=[data, *sequences],
-            outputs_info=[None, a0, None, None, P0, None, None],
+            outputs_info=[None, a0, None, P0, None],
             non_sequences=non_sequences,
             name="forward_kalman_pass",
             strict=False,
             return_updates=False,
         )
 
-        outputs = self._postprocess_scan_results(
-            results, a0, P0, n=data.type.shape[0], k_states=k_states, k_endog=k_endog
+        _, d, _, Z, _, H, _ = params
+        return self._assemble_outputs(
+            results=results,
+            data=data,
+            a0=a0,
+            P0=P0,
+            d=d,
+            Z=Z,
+            H=H,
+            k_states=k_states,
+            k_endog=k_endog,
         )
+
+    def _assemble_outputs(
+        self, results, data, a0, P0, d, Z, H, k_states, k_endog
+    ) -> list[TensorVariable]:
+        """Return the outputs in ``FILTER_OUTPUT_NAMES`` order, then the log-likelihood."""
+        n = data.type.shape[0]
+        filtered_states, predicted_states, filtered_covs, predicted_covs, loglike_obs = (
+            self._postprocess_scan_results(results=results, a0=a0, P0=P0, n=n, k_states=k_states)
+        )
+        observed_states, observed_covs = self._forecast_observations(
+            data=data,
+            predicted_states=predicted_states,
+            predicted_covs=predicted_covs,
+            d=d,
+            Z=Z,
+            H=H,
+            n=n,
+            k_endog=k_endog,
+        )
+
+        outputs = [
+            filtered_states,
+            predicted_states,
+            observed_states,
+            filtered_covs,
+            predicted_covs,
+            observed_covs,
+            loglike_obs,
+        ]
         return self._declare_covariance_structure(outputs)
+
+    def _forecast_observations(
+        self, data, predicted_states, predicted_covs, d, Z, H, n, k_endog
+    ) -> tuple[TensorVariable, TensorVariable]:
+        """
+        Compute the one-step observation forecasts from the predicted states.
+
+        Missing components forecast zero, and their rows and columns of the covariance hold only
+        the jitter.
+
+        Returns
+        -------
+        observed_states : TensorVariable
+            Forecasts ``d + Z a[t | t-1]``, shape ``(n, k_endog)``.
+        observed_covs : TensorVariable
+            Forecast covariances ``Z P[t | t-1] Z^T + H``, shape ``(n, k_endog, k_endog)``.
+        """
+        # Built outside the scan so the (n, k_endog, k_endog) sequence exists only if used.
+        observed = pt.bitwise_not(missing_mask(data, self.missing_fill_value)).astype(
+            predicted_states.dtype
+        )
+        Z_masked = observed[..., None] * Z
+        H_masked = observed[..., :, None] * observed[..., None, :] * H
+
+        observed_states = observed * d + (Z_masked @ predicted_states[..., None])[..., 0]
+        observed_states = pt.specify_shape(observed_states, (n, k_endog))
+        observed_states.name = FILTER_OUTPUT_NAMES[4]
+
+        observed_covs = (
+            quad_form_sym(Z_masked, predicted_covs)
+            + H_masked
+            + self.cov_jitter * pt.eye(k_endog, dtype=predicted_covs.dtype)
+        )
+        observed_covs = pt.specify_shape(observed_covs, (n, k_endog, k_endog))
+        observed_covs.name = FILTER_OUTPUT_NAMES[5]
+
+        return observed_states, observed_covs
 
     def _declare_covariance_structure(self, outputs) -> list[TensorVariable]:
         """
@@ -235,9 +310,7 @@ class BaseFilter(ABC):
 
         return [*states, *covariances, loglike]
 
-    def _postprocess_scan_results(
-        self, results, a0, P0, n, k_states, k_endog
-    ) -> list[TensorVariable]:
+    def _postprocess_scan_results(self, results, a0, P0, n, k_states) -> list[TensorVariable]:
         """
         Transform the values returned by the Kalman Filter scan into a form expected by users. In particular:
         1. Append the initial state and covariance matrix to their respective Kalman predictions. This matches the
@@ -254,10 +327,8 @@ class BaseFilter(ABC):
         (
             filtered_states,
             predicted_states,
-            observed_states,
             filtered_covariances,
             predicted_covariances,
-            observed_covariances,
             loglike_obs,
         ) = results
 
@@ -280,26 +351,16 @@ class BaseFilter(ABC):
         predicted_covariances = pt.specify_shape(predicted_covariances, (n, k_states, k_states))
         predicted_covariances.name = FILTER_OUTPUT_NAMES[3]
 
-        observed_states = pt.specify_shape(observed_states, (n, k_endog))
-        observed_states.name = FILTER_OUTPUT_NAMES[4]
-
-        observed_covariances = pt.specify_shape(observed_covariances, (n, k_endog, k_endog))
-        observed_covariances.name = FILTER_OUTPUT_NAMES[5]
-
         loglike_obs = pt.specify_shape(loglike_obs.squeeze(), (n,))
         loglike_obs.name = "loglike_obs"
 
-        filter_results = [
+        return [
             filtered_states,
             predicted_states,
-            observed_states,
             filtered_covariances,
             predicted_covariances,
-            observed_covariances,
             loglike_obs,
         ]
-
-        return filter_results
 
     def handle_missing_values(
         self, y, Z, H, d
@@ -406,9 +467,7 @@ class BaseFilter(ABC):
         return a_hat, P_hat
 
     @staticmethod
-    def update(
-        a, P, y, d, Z, H, nan_mask
-    ) -> tuple[TensorVariable, TensorVariable, TensorVariable, TensorVariable, TensorVariable]:
+    def update(a, P, y, d, Z, H, nan_mask) -> tuple[TensorVariable, TensorVariable, TensorVariable]:
         """
         Perform the update step of the Kalman filter.
 
@@ -445,9 +504,12 @@ class BaseFilter(ABC):
 
         Returns
         -------
-        tuple[TensorVariable, TensorVariable, TensorVariable, TensorVariable, TensorVariable]
-            A tuple containing the updated state vector `a_filtered`, the updated covariance matrix `P_filtered`, the
-            predicted observation `obs_mu`, the predicted observation covariance matrix `obs_cov`, and the log-likelihood `ll`.
+        a_filtered : TensorVariable
+            The updated state vector.
+        P_filtered : TensorVariable
+            The updated state covariance matrix.
+        ll : TensorVariable
+            The log-likelihood of the observation at time t.
         """
         raise NotImplementedError
 
@@ -497,10 +559,6 @@ class BaseFilter(ABC):
             One-step forecast of next-period hidden states given all information up to and including the present
             observation, a[t+1 | t]
 
-        obs_mu: TensorVariable
-            Estimates of the current observation given all information available prior to the current state,
-             d + Z @ a[t | t-1]
-
         P_filtered: TensorVariable
             Best linear estimate of the covariance between hidden states, given all information up to and including
             the present observation, P[t | t]
@@ -509,13 +567,9 @@ class BaseFilter(ABC):
             Covariance between the one-step forecasted hidden states given all information up to and including the
             present observation, P[t+1 | t]
 
-        obs_cov: TensorVariable
-            Covariance between estimated present observations, given all information available prior to the current
-            state, Z @ P[t | t-1] @ Z.T + H
-
         ll: float
-            Likelihood of the time t observation vector under the multivariate normal distribution parameterized by
-            `obs_mu` and `obs_cov`
+            Likelihood of the time t observation vector under the multivariate normal distribution with mean
+            d + Z @ a[t | t-1] and covariance Z @ P[t | t-1] @ Z.T + H
 
         References
         ----------
@@ -525,14 +579,13 @@ class BaseFilter(ABC):
         y, a, P, c, d, T, Z, R, H, Q = self.unpack_args(args)
         y_masked, Z_masked, H_masked, d_masked, nan_mask = self.handle_missing_values(y, Z, H, d)
 
-        a_filtered, P_filtered, obs_mu, obs_cov, ll = self.update(
+        a_filtered, P_filtered, ll = self.update(
             y=y_masked, a=a, d=d_masked, P=P, Z=Z_masked, H=H_masked, nan_mask=nan_mask
         )
 
         a_hat, P_hat = self.predict(a=a_filtered, P=P_filtered, c=c, T=T, R=R, Q=Q)
-        outputs = (a_filtered, a_hat, obs_mu, P_filtered, P_hat, obs_cov, ll)
 
-        return outputs
+        return a_filtered, a_hat, P_filtered, P_hat, ll
 
 
 class StandardFilter(BaseFilter):
@@ -599,28 +652,28 @@ class StandardFilter(BaseFilter):
 
         Returns
         -------
-        tuple[TensorVariable, TensorVariable, TensorVariable, TensorVariable, float]
-            A tuple containing the updated state vector `a_filtered`, the updated covariance matrix `P_filtered`,
-            the one-step forecast mean `y_hat`, one-step forcast covariance matrix  `F`, and the log-likelihood of
-            the data, given the one-step forecasts, `ll`.
+        a_filtered : TensorVariable
+            The updated state vector.
+        P_filtered : TensorVariable
+            The updated state covariance matrix.
+        ll : TensorVariable
+            The log-likelihood of the data, given the one-step forecasts.
 
         References
         ----------
         .. [1] Durbin, J., and S. J. Koopman. Time Series Analysis by State Space Methods.
                2nd ed, Oxford University Press, 2012.
         """
-        y_hat = d + Z @ a
-        v = y - y_hat
-
+        v = y - (d + Z @ a)
         PZT = P.dot(Z.mT)
-        F = Z.dot(PZT) + stabilize(H, self.cov_jitter)
 
-        # A masked row of F holds only the stabilizing jitter, which log |F| would count as
-        # log(jitter). Put a one there instead; the gain and the innovation are zero on that row.
-        observed = pt.bitwise_not(nan_mask).astype(F.dtype)
-        F_scored = F * pt.outer(observed, observed) + pt.eye(dim_of(F, 0)) * (1 - observed)
+        # Z and H arrive with the missing rows zeroed, so F is a diagonal plus a term of rank at
+        # most k_states. A missing row gets a one on the diagonal rather than the jitter, which
+        # log |F| would count as log(jitter); the gain and the innovation are zero on that row.
+        observed = pt.bitwise_not(nan_mask).astype(P.dtype)
+        F = Z.dot(PZT) + H + pt.diag(observed * self.cov_jitter + (1 - observed))
 
-        F_chol = pt.linalg.cholesky(F_scored, lower=True)
+        F_chol = pt.linalg.cholesky(F, lower=True)
 
         K = pt.linalg.cho_solve((F_chol, True), PZT.mT).mT
 
@@ -630,10 +683,12 @@ class StandardFilter(BaseFilter):
             I_KZ = pt.eye(dim_of(a, 0)) - K @ Z
             P_filtered = quad_form_sym(I_KZ, P) + quad_form_sym(K, H)
         else:
-            # Equal to the Joseph form with unjittered H: the second jitter cancels the one inside
-            # K. It subtracts nearly equal terms, so it carries rounding error of order
-            # eps * ||P||, which can exceed Q and H.
-            P_filtered = P - quad_form_sym(K, stabilize(F, self.cov_jitter))
+            # Equal to the Joseph form with unjittered H, P - K (F + jitter) K^T, written through
+            # K F K^T = K Z P so that no k_endog x k_endog product is formed. It subtracts nearly
+            # equal terms, so it carries rounding error of order eps * ||P||, which can exceed Q
+            # and H.
+            KZP = K @ PZT.mT
+            P_filtered = P - 0.5 * (KZP + KZP.mT) - self.cov_jitter * K @ K.mT
 
         F_inv_v = pt.linalg.cho_solve((F_chol, True), v)
         inner_term = v.T @ F_inv_v
@@ -644,7 +699,7 @@ class StandardFilter(BaseFilter):
         # log-determinant all vanish with it.
         ll = -0.5 * (observed.sum() * MVN_CONST + F_logdet + inner_term).ravel()[0]
 
-        return a_filtered, P_filtered, y_hat, F, ll
+        return a_filtered, P_filtered, ll
 
 
 class SquareRootFilter(BaseFilter):
@@ -696,8 +751,7 @@ class SquareRootFilter(BaseFilter):
         # Rename P to P_chol for clarity
         P_chol = P
 
-        y_hat = Z.dot(a) + d
-        v = y - y_hat
+        v = y - (Z.dot(a) + d)
         H_chol = pt.linalg.cholesky(stabilize(H, self.cov_jitter), lower=True)
 
         # The following notation comes from https://ipnpr.jpl.nasa.gov/progress_report/42-233/42-233A.pdf
@@ -751,22 +805,20 @@ class SquareRootFilter(BaseFilter):
         a_filtered = pt.specify_shape(a_filtered, (k_states,))
         P_chol_filtered = pt.specify_shape(P_chol_filtered, (k_states, k_states))
 
-        return a_filtered, P_chol_filtered, y_hat, F_chol, ll
+        return a_filtered, P_chol_filtered, ll
 
-    def _postprocess_scan_results(
-        self, results, a0, P0, n, k_states, k_endog
-    ) -> list[TensorVariable]:
+    def _postprocess_scan_results(self, results, a0, P0, n, k_states) -> list[TensorVariable]:
         """
         Convert the Cholesky factor of the covariance matrix back to the covariance matrix itself.
         """
-        results = super()._postprocess_scan_results(results, a0, P0, n, k_states, k_endog)
+        results = super()._postprocess_scan_results(
+            results=results, a0=a0, P0=P0, n=n, k_states=k_states
+        )
         (
             filtered_states,
             predicted_states,
-            observed_states,
             filtered_covariances_cholesky,
             predicted_covariances_cholesky,
-            observed_covariances_cholesky,
             loglike_obs,
         ) = results
 
@@ -782,17 +834,12 @@ class SquareRootFilter(BaseFilter):
         predicted_covariances = square_sequence(
             predicted_covariances_cholesky, k=k_states, name=FILTER_OUTPUT_NAMES[3]
         )
-        observed_covariances = square_sequence(
-            observed_covariances_cholesky, k=k_endog, name=FILTER_OUTPUT_NAMES[5]
-        )
 
         return [
             filtered_states,
             predicted_states,
-            observed_states,
             filtered_covariances,
             predicted_covariances,
-            observed_covariances,
             loglike_obs,
         ]
 
@@ -814,8 +861,7 @@ class UnivariateFilter(BaseFilter):
     """
 
     def _univariate_inner_filter_step(self, y, Z_row, d_row, sigma_H, nan_flag, a, P):
-        y_hat = Z_row.dot(a) + d_row
-        v = y - y_hat
+        v = y - (Z_row.dot(a) + d_row)
 
         PZT = P.dot(Z_row.T)
         F = Z_row.dot(PZT) + sigma_H
@@ -833,7 +879,7 @@ class UnivariateFilter(BaseFilter):
 
         ll_inner = pt.switch(F_zero_flag, 0.0, pt.log(F) + v**2 / F)
 
-        return a_filtered, P_filtered, pt.atleast_1d(y_hat), pt.atleast_2d(F), ll_inner
+        return a_filtered, P_filtered, ll_inner
 
     def kalman_step(self, *args):
         y, a, P, c, d, T, Z, R, H, Q = self.unpack_args(args)
@@ -843,18 +889,13 @@ class UnivariateFilter(BaseFilter):
         result = pytensor.scan(
             self._univariate_inner_filter_step,
             sequences=[y_masked, Z_masked, d_masked, pt.diag(H_masked), nan_mask],
-            outputs_info=[a, P, None, None, None],
+            outputs_info=[a, P, None],
             name="univariate_inner_scan",
             return_updates=False,
         )
 
-        a_filtered, P_filtered, obs_mu, obs_cov, ll_inner = result
-        a_filtered, P_filtered, obs_mu, obs_cov = (
-            a_filtered[-1],
-            P_filtered[-1],
-            obs_mu[-1],
-            obs_cov[-1],
-        )
+        a_filtered, P_filtered, ll_inner = result
+        a_filtered, P_filtered = a_filtered[-1], P_filtered[-1]
 
         P_filtered = 0.5 * (P_filtered + P_filtered.mT)
         a_hat, P_hat = self.predict(a=a_filtered, P=P_filtered, c=c, T=T, R=R, Q=Q)
@@ -862,7 +903,7 @@ class UnivariateFilter(BaseFilter):
         n_observed = pt.bitwise_not(nan_mask).astype(ll_inner.dtype).sum()
         ll = -0.5 * (n_observed * MVN_CONST + ll_inner.sum())
 
-        return a_filtered, a_hat, obs_mu, P_filtered, P_hat, obs_cov, ll
+        return a_filtered, a_hat, P_filtered, P_hat, ll
 
 
 class ConvergentFilter(StandardFilter):
@@ -960,23 +1001,23 @@ class ConvergentFilter(StandardFilter):
         return Assert(self._MISSING_DATA_MSG)(data, pt.all(pt.bitwise_not(missing)))
 
     def _kalman_step(self, y, a, P, c, d, T, Z, R, H, Q):
-        a_filt, P_filt, y_hat, F, ll = self.update(
+        a_filt, P_filt, ll = self.update(
             a=a, P=P, y=y, d=d, Z=Z, H=H, nan_mask=pt.zeros((dim_of(Z, -2),), dtype=bool)
         )
         a_hat, P_hat = self.predict(a=a_filt, P=P_filt, c=c, T=T, R=R, Q=Q)
-        return a_filt, a_hat, y_hat, P_filt, P_hat, F, ll
+        return a_filt, a_hat, P_filt, P_hat, ll
 
     def _full_kalman_scan(self, data, a0, P0, c, d, T, Z, R, H, Q, stop_early):
         def body(y, a_prev, P_prev, *params):
             out = self._kalman_step(y, a_prev, P_prev, *params)
             if stop_early:
-                return out, until(pt.sqrt(((out[4] - P_prev) ** 2).sum()) < self.tol)
+                return out, until(pt.sqrt(((out[3] - P_prev) ** 2).sum()) < self.tol)
             return out
 
         return pytensor.scan(
             body,
             sequences=[data],
-            outputs_info=[None, a0, None, None, P0, None, None],
+            outputs_info=[None, a0, None, P0, None],
             non_sequences=[c, d, T, Z, R, H, Q],
             strict=False,
             return_updates=False,
@@ -997,21 +1038,17 @@ class ConvergentFilter(StandardFilter):
             Filtered states, shape ``(n, m)``.
         a_hat : TensorVariable
             Predicted states, shape ``(n, m)``.
-        y_hat : TensorVariable
-            Predicted observations, shape ``(n, p)``.
         P_filt : TensorVariable
             Filtered state covariances, shape ``(n, m, m)``. Constant from step ``k`` on.
         P_hat : TensorVariable
             Predicted state covariances, shape ``(n, m, m)``. Constant from step ``k`` on.
-        F : TensorVariable
-            Innovation covariances, shape ``(n, p, p)``. Constant from step ``k`` on.
         loglike_obs : TensorVariable
             Per-timestep log-likelihood, shape ``(n,)``.
         k : TensorVariable
             Scalar integer convergence step. The pullback splits the adjoint on it.
         """
         n = data.shape[0]
-        (a_filt_tr, a_hat_tr, y_hat_tr, P_filt_tr, P_hat_tr, F_tr, ll_tr) = self._full_kalman_scan(
+        (a_filt_tr, a_hat_tr, P_filt_tr, P_hat_tr, ll_tr) = self._full_kalman_scan(
             data, a0, P0, c, d, T, Z, R, H, Q, stop_early=True
         )
 
@@ -1034,27 +1071,24 @@ class ConvergentFilter(StandardFilter):
 
         # Tail scan: fixed K*, F* (no per-step Cholesky). Recurrent slot is a_hat.
         def tail_body(y, a_prev):
-            y_hat = d + Z @ a_prev
-            v = y - y_hat
+            v = y - (d + Z @ a_prev)
             solved = solve_triangular(F_chol_star, v, lower=True)
             ll = -0.5 * (mvn_constant + logdet_F_star + (solved * solved).sum())
             a_filt = a_prev + K_star @ v
-            return a_filt, T @ a_filt + c, y_hat, ll
+            return a_filt, T @ a_filt + c, ll
 
-        a_filt_fx, a_hat_fx, y_hat_fx, ll_fx = pytensor.scan(
+        a_filt_fx, a_hat_fx, ll_fx = pytensor.scan(
             tail_body,
             sequences=[data[k:]],
-            outputs_info=[None, a_star, None, None],
+            outputs_info=[None, a_star, None],
             strict=False,
             return_updates=False,
         )
 
-        # Stitch: in the tail, P_filt, P_hat, F are constants (broadcast).
-        n_fx = n - k
-        m_shape = (n_fx, dim_of(P_star, -1), dim_of(P_star, -1))
+        # Stitch: in the tail, P_filt and P_hat are constants (broadcast).
+        m_shape = (n - k, dim_of(P_star, -1), dim_of(P_star, -1))
         P_filt_fx = pt.broadcast_to(P_filt_star, m_shape)
         P_hat_fx = pt.broadcast_to(P_star, m_shape)
-        F_fx = pt.broadcast_to(F_star, (n_fx, dim_of(Z, -2), dim_of(Z, -2)))
 
         def cat(a, b):
             return pt.concatenate([a, b], axis=0)
@@ -1062,10 +1096,8 @@ class ConvergentFilter(StandardFilter):
         return (
             cat(a_filt_tr[:k], a_filt_fx),
             cat(a_hat_tr[:k], a_hat_fx),
-            cat(y_hat_tr[:k], y_hat_fx),
             cat(P_filt_tr[:k], P_filt_fx),
             cat(P_hat_tr[:k], P_hat_fx),
-            cat(F_tr[:k], F_fx),
             cat(ll_tr[:k], ll_fx),
             k,
         )
@@ -1217,17 +1249,18 @@ class ConvergentFilter(StandardFilter):
         data = pt.specify_shape(data, (data.type.shape[0], k_endog))
 
         op = ConvergentKalmanOp(filt=self)
-        a_filt, a_hat, y_hat, P_filt, P_hat, F, ll, _k = op(data, a0, P0, c, d, T, Z, R, H, Q)
-        n = data.type.shape[0]
-        outputs = self._postprocess_scan_results(
-            (a_filt, a_hat, y_hat, P_filt, P_hat, F, ll[..., None]),
-            a0,
-            P0,
-            n=n,
+        a_filt, a_hat, P_filt, P_hat, ll, _k = op(data, a0, P0, c, d, T, Z, R, H, Q)
+        return self._assemble_outputs(
+            results=(a_filt, a_hat, P_filt, P_hat, ll[..., None]),
+            data=data,
+            a0=a0,
+            P0=P0,
+            d=d,
+            Z=Z,
+            H=H,
             k_states=k_states,
             k_endog=k_endog,
         )
-        return self._declare_covariance_structure(outputs)
 
 
 class ConvergentKalmanOp(SymbolicOp):
@@ -1249,13 +1282,13 @@ class ConvergentKalmanOp(SymbolicOp):
         return list(self._filt._convergent_forward(*inputs))
 
     def pullback(self, inputs, outputs, output_grads):
-        # `outputs` are the 8 forward outputs of `_convergent_forward`:
-        # (a_filt, a_hat, y_hat, P_filt, P_hat, F, ll, k). Only the sequences we need for the
-        # backward are bound; the rest are `_`. Similarly, `output_grads[6]` is the adjoint on `ll`;
+        # `outputs` are the 6 forward outputs of `_convergent_forward`:
+        # (a_filt, a_hat, P_filt, P_hat, ll, k). Only the sequences we need for the
+        # backward are bound; the rest are `_`. Similarly, `output_grads[4]` is the adjoint on `ll`;
         # all other output adjoints are assumed disconnected (see class docstring).
         data_, a0_, P0_, c_, d_, T_, Z_, R_, H_, Q_ = inputs
-        _, a_hat_sym, _, _, P_hat_sym, _, _, k_sym = outputs
-        dll = output_grads[6]
+        _, a_hat_sym, _, P_hat_sym, _, k_sym = outputs
+        dll = output_grads[4]
 
         # Split the recorded per-step sequences at the convergence step `k_sym`. The
         # pre-convergence slice is `[:k_sym]` and the post-convergence slice is `[k_sym:]`;
@@ -1343,7 +1376,7 @@ class ConvergentKalmanOp(SymbolicOp):
         # covariance). disconnected_grad on the adjoints keeps pt.grad from trying to chase their
         # own parameter dependence (they are outputs of the post-convergence backward and are
         # treated as constants here. If we connect their gradients we would be double-counting).
-        _, a_hat_rb, _, _, P_hat_rb, _, ll_rb = self._filt._full_kalman_scan(
+        _, a_hat_rb, _, P_hat_rb, ll_rb = self._filt._full_kalman_scan(
             data_tr,
             a0_,
             P0_,

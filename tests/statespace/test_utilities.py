@@ -146,34 +146,21 @@ def get_sm_state_from_output_name(res, name):
 
 def statsmodels_filter(data, a0, P0, c, d, T, Z, R, H, Q):
     """
-    Filter ``data`` through statsmodels with the given matrices and return its filter results, for
-    use as a reference. Missing entries of ``data`` are marked with ``NaN``.
-
-    A matrix with a leading time axis is time-varying. statsmodels puts the time axis last, and
-    takes a time-invariant intercept as a column.
+    Filter ``data`` through statsmodels with the given matrices, for use as a reference. Missing
+    entries of ``data`` are marked with ``NaN``. Time-varying matrices take the time axis last, as
+    in statsmodels.
     """
-
-    def to_statsmodels(x, core_ndim):
-        if x.ndim > core_ndim:
-            return np.moveaxis(x, 0, -1)
-        return np.expand_dims(x, -1) if core_ndim == 1 else x
-
-    mod = sm.tsa.statespace.MLEModel(data, k_states=T.shape[-1], k_posdef=Q.shape[-1])
-    mod.ssm["obs_intercept"] = to_statsmodels(d, 1)
-    mod.ssm["design"] = to_statsmodels(Z, 2)
-    mod.ssm["obs_cov"] = to_statsmodels(H, 2)
-    mod.ssm["state_intercept"] = to_statsmodels(c, 1)
-    mod.ssm["transition"] = to_statsmodels(T, 2)
-    mod.ssm["selection"] = to_statsmodels(R, 2)
-    mod.ssm["state_cov"] = to_statsmodels(Q, 2)
+    mod = sm.tsa.statespace.MLEModel(data, k_states=T.shape[0], k_posdef=Q.shape[0])
+    mod.ssm["obs_intercept"] = d if d.ndim == 2 else np.expand_dims(d, -1)
+    mod.ssm["design"] = Z
+    mod.ssm["obs_cov"] = H
+    mod.ssm["state_intercept"] = c if c.ndim == 2 else np.expand_dims(c, -1)
+    mod.ssm["transition"] = T
+    mod.ssm["selection"] = R
+    mod.ssm["state_cov"] = Q
     mod.ssm.initialize_known(a0, P0)
 
     return mod.ssm.filter()
-
-
-def statsmodels_loglike_obs(data, a0, P0, c, d, T, Z, R, H, Q):
-    """Per-timestep log-likelihood of :func:`statsmodels_filter`."""
-    return statsmodels_filter(data, a0, P0, c, d, T, Z, R, H, Q).llf_obs
 
 
 def nile_test_test_helper(rng, n_missing=0):
