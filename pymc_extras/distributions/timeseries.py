@@ -438,6 +438,9 @@ def discrete_mc_moment(op, rv, P, steps, init_dist, state_rng):
 def discrete_mc_logp(op, values, P, steps, init_dist, state_rng, **kwargs):
     value = values[0]
     n_lags = op.n_lags
+    n_states = P.shape[-1]
+    valid = pt.all((value >= 0) & (value < n_states), axis=-1)
+    value = pt.clip(value, 0, n_states - 1)
 
     # The n_lags + 1 state indices per transition: x_{t-n_lags}, ..., x_{t-1}, x_t.
     indices = [value[..., i : -(n_lags - i) if n_lags != i else None] for i in range(n_lags + 1)]
@@ -472,7 +475,7 @@ def discrete_mc_logp(op, values, P, steps, init_dist, state_rng, **kwargs):
     [init_dist_core_dim] = resolve_shapes([pt.atleast_1d(init_dist).shape[-1]])
 
     return check_parameters(
-        mc_logprob,
+        pt.switch(valid, mc_logprob, -np.inf),
         pt.all(pt.eq(pt.stack(p_shape[-(n_lags + 1) :]), p_shape[-1])),
         pt.all(pt.allclose(P.sum(axis=-1), 1.0)),
         pt.eq(init_dist_core_dim, n_lags),
