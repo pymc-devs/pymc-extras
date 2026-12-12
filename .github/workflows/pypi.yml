@@ -1,4 +1,9 @@
 name: PyPI
+
+# Read-only by default; the publish job elevates only what Trusted Publishing needs
+permissions:
+  contents: read
+
 on:
   pull_request:
     branches: [main]
@@ -15,6 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
@@ -23,6 +29,10 @@ jobs:
           pip install build
           python3 -m build
       - name: Check the sdist installs and imports
+        env:
+          # Interpolations moved out of the inline python code (zizmor:
+          # template-injection); the version to expect comes from the release tag
+          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && format('{0}', github.ref_name) || '' }}
         run: |
             mkdir -p test-sdist
             cd test-sdist
@@ -30,16 +40,18 @@ jobs:
             venv-sdist/bin/python -m pip install numpy
             venv-sdist/bin/python -m pip install ../dist/pymc_extras*.tar.gz
             echo "Checking import and version number (on release)"
-            venv-sdist/bin/python -c "import pymc_extras as pmx; assert pmx.__version__ == '${{ github.ref_name }}'[1:] if '${{ github.ref_type }}' == 'tag' else True; print(pmx.__version__)"
+            venv-sdist/bin/python -c "import os; import pymc_extras as pmx; expected = os.environ['EXPECTED_VERSION']; assert (not expected) or pmx.__version__ == expected[1:]; print(pmx.__version__)"
             cd ..
       - name: Check the bdist installs and imports
+        env:
+          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && format('{0}', github.ref_name) || '' }}
         run: |
               mkdir -p test-bdist
               cd test-bdist
               python -m venv venv-bdist
               venv-bdist/bin/python -m pip install ../dist/pymc_extras*.whl
               echo "Checking import and version number (on release)"
-              venv-bdist/bin/python -c "import pymc_extras as pmx; assert pmx.__version__ == '${{ github.ref_name }}'[1:] if '${{ github.ref_type }}' == 'tag' else pmx.__version__; print(pmx.__version__)"
+              venv-bdist/bin/python -c "import os; import pymc_extras as pmx; expected = os.environ['EXPECTED_VERSION']; assert (not expected) or pmx.__version__ == expected[1:]; print(pmx.__version__)"
               cd ..
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -62,4 +74,4 @@ jobs:
         with:
           name: artifact
           path: dist
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # v1.14.2
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
