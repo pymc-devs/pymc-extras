@@ -1,6 +1,9 @@
 import numpy as np
 import pytest
 
+from pymc_extras.inference.importance_sampling import (
+    importance_sampling as shared_importance_sampling,
+)
 from pymc_extras.inference.pathfinder.importance_sampling import importance_sampling
 
 
@@ -109,3 +112,24 @@ def test_importance_sampling_oversized_num_draws_falls_back(rng):
 
     assert result.samples.shape == (20, N)  # pool is only 5 -> required the replacement fallback
     assert any("psir" in w.lower() for w in result.warnings)
+
+
+def test_importance_sampling_ess_and_shared_export(rng):
+    assert shared_importance_sampling is importance_sampling
+
+    samples = rng.normal(size=(1, 40, 2))
+    zeros = np.zeros((1, 40))
+
+    res_none = importance_sampling(samples, zeros, zeros, num_draws=20, method=None)
+    assert res_none.ess is None
+
+    res_equal = importance_sampling(
+        samples, zeros, zeros, num_draws=20, method="identity", random_seed=1
+    )
+    assert res_equal.ess == pytest.approx(40.0, rel=1e-6)
+
+    skewed_logP = np.linspace(-10.0, 0.0, 40)[None, :]
+    res_skewed = importance_sampling(
+        samples, skewed_logP, zeros, num_draws=20, method="psir", random_seed=1
+    )
+    assert 1.0 < res_skewed.ess < 40.0
