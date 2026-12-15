@@ -7,7 +7,7 @@ import pandas as pd
 
 from xarray import Dataset, DataTree
 
-from pymc_extras.statespace.utils.constants import OBSERVED_DATA_NAME
+from pymc_extras.statespace.utils.constants import OBSERVED_LIKELIHOOD_NAME
 
 if TYPE_CHECKING:
     from pymc_extras.statespace.core.statespace import PyMCStateSpace
@@ -148,7 +148,7 @@ def data_from_idata(idata: DataTree, group: str) -> pd.DataFrame:
     idata : DataTree
         Inference data to read.
     group : str
-        Group holding the registered data, ``"constant_data"`` for a fit.
+        Group holding the observed variable, ``"observed_data"`` for a fit.
 
     Returns
     -------
@@ -162,13 +162,13 @@ def data_from_idata(idata: DataTree, group: str) -> pd.DataFrame:
         If ``idata`` has no group named ``group``, or that group holds no observed data.
     """
     dataset = _require_group(idata, group)
-    if OBSERVED_DATA_NAME not in dataset.data_vars:
+    if OBSERVED_LIKELIHOOD_NAME not in dataset.data_vars:
         raise ValueError(
-            f"The {group!r} group holds no {OBSERVED_DATA_NAME!r} variable, so the observed data "
-            f"cannot be recovered. It holds: {', '.join(sorted(dataset.data_vars))}."
+            f"The {group!r} group holds no {OBSERVED_LIKELIHOOD_NAME!r} variable, so the observed "
+            f"data cannot be recovered. It holds: {', '.join(sorted(dataset.data_vars))}."
         )
 
-    data = dataset[OBSERVED_DATA_NAME].to_pandas()
+    data = dataset[OBSERVED_LIKELIHOOD_NAME].to_pandas()
     if isinstance(data.index, pd.DatetimeIndex) and data.index.freq is None:
         # A round-trip through the inference data drops the frequency, which the data
         # preprocessor warns about and the forecast index needs.

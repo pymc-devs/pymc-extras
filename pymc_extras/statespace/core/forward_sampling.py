@@ -94,7 +94,7 @@ def _sample_conditional(
     fit_coords = coords_from_idata(ss_mod, idata, "observed_data")
     fit_dims = dims_from_idata(ss_mod, idata, group)
     if data is None:
-        data = data_from_idata(idata, "constant_data")
+        data = data_from_idata(idata, "observed_data")
 
     with pm.Model(coords=fit_coords) as forward_model:
         matrices, grouped_outputs = dummy_graph.kalman_filter_outputs_from_dummy_graph(
@@ -506,7 +506,7 @@ def sample_filter_outputs(
         matrices = ss_mod._insert_data_variables(matrices)
 
         x0, P0, c, d, T, Z, R, H, Q = matrices
-        data = data_from_idata(idata, "constant_data")
+        data = data_from_idata(idata, "observed_data")
 
         obs_coords = m.coords.get(OBS_STATE_DIM, None)
 

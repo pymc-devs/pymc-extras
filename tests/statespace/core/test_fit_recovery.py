@@ -172,7 +172,7 @@ def test_recovered_data_matches_the_fit(exog_fit):
     """Values and index round-trip; the sentinel stands where the fit saw ``nan``."""
     mod, idata, data, exog = exog_fit
 
-    recovered = data_from_idata(idata, "constant_data")
+    recovered = data_from_idata(idata, "observed_data")
 
     assert recovered.shape == data.shape
     assert recovered.index.equals(data.index)
@@ -233,7 +233,7 @@ def test_recovered_exog_can_be_registered(exog_fit):
 def test_missing_observed_data_names_what_the_group_holds(exog_fit):
     mod, idata, *_ = exog_fit
 
-    with pytest.raises(ValueError, match="holds no 'data' variable"):
+    with pytest.raises(ValueError, match="holds no 'obs' variable"):
         data_from_idata(idata, "prior")
 
 
@@ -269,7 +269,7 @@ def test_recovered_data_carries_the_sentinel_where_the_fit_saw_nan():
             return idata, pymc_mod.compile_logp()(pymc_mod.initial_point())
 
     idata, raw_logp = fit_and_score(raw)
-    recovered = data_from_idata(idata, "constant_data")
+    recovered = data_from_idata(idata, "observed_data")
 
     assert np.isnan(recovered.values).sum() == 0
     assert (recovered.values[[3, 11, 12]] == MISSING_FILL).all()
