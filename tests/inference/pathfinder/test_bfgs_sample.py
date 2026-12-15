@@ -89,7 +89,7 @@ def test_neg_logp_dlogp_takes_model_dtype():
 def _pathfinder_sample_fn(N, J, mode, floatX="float64"):
     with pytensor.config.change_flags(floatX=floatX):
         with pm.Model() as model:
-            pm.Normal("x", 0, 1, shape=N)
+            pm.Normal("x", 0.0, 1.0, shape=N)
         return make_pathfinder_sample_fn(
             model=model,
             N=N,

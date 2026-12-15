@@ -1377,9 +1377,9 @@ class TestCensored:
             )
 
         with pm.Model(coords=coords) as ref_m:
-            dist = pmd.Normal.dist(mu=mu, sigma=1)
-            pmd.Censored("x", dist=dist, lower=0, dims=dims)
-            pmd.Censored("y", dist=dist, lower=0, observed=observed, dims=dims)
+            dist = pmd.Normal.dist(mu=mu, sigma=1.0)
+            pmd.Censored("x", dist=dist, lower=0.0, dims=dims)
+            pmd.Censored("y", dist=dist, lower=0.0, observed=observed, dims=dims)
 
         assert equivalent_models(m, ref_m, strict_dtype=False)
 
