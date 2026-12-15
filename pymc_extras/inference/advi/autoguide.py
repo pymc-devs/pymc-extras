@@ -62,6 +62,17 @@ def get_value_shapes_and_dims(
 FitQuantities = dict[str, tuple[tuple[str, ...], np.ndarray]]
 
 
+def _detach_density_params(
+    logq: pt.TensorVariable, draws: list[Variable], params: tuple[Variable, ...]
+) -> pt.TensorVariable:
+    """Detach ``params`` in the density of ``logq`` while keeping their path through ``draws``."""
+    # graph_replace does not rewrite inside a replacement, so swapping each draw for a copy of
+    # itself leaves the params inside the draws attached.
+    kept_draws = {draw: draw.copy() for draw in draws}
+    detached_params = {param: disconnected_grad(param) for param in params}
+    return graph_replace(logq, kept_draws | detached_params)
+
+
 @dataclass(frozen=True)
 class AutoGuideModel:
     model: Model
@@ -136,11 +147,7 @@ class AutoGuideModel:
         logq = pt.sum([logp_term.sum() for logp_term in logp_terms.values()])
 
         if path_derivative_gradient:
-            # Detach variational parameters from the density evaluation. The remaining
-            # gradient flows through the random draws (the path derivative); the dropped
-            # score-function term has zero expectation.
-            repl = {p: disconnected_grad(p) for p in self.params}
-            logq = graph_replace(logq, repl)
+            logq = _detach_density_params(logq, draws=self.model.deterministics, params=self.params)
 
         return logq
 
@@ -283,7 +290,7 @@ class AutoFullRankGuideModel(AutoGuideModel):
         logq = logq.sum()
 
         if path_derivative_gradient:
-            logq = graph_replace(logq, {p: disconnected_grad(p) for p in self.params})
+            logq = _detach_density_params(logq, draws=[latent], params=self.params)
 
         return logq
 
@@ -397,7 +404,7 @@ class AutoLowRankGuideModel(AutoGuideModel):
         logq = -0.5 * quad - 0.5 * logdet - 0.5 * n_dim * np.log(2 * np.pi)
 
         if path_derivative_gradient:
-            logq = graph_replace(logq, {p: disconnected_grad(p) for p in self.params})
+            logq = _detach_density_params(logq, draws=[u], params=self.params)
 
         return logq
 
