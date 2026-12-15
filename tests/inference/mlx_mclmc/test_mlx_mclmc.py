@@ -558,25 +558,30 @@ def test_non_finite_advi_falls_back_to_the_uninformed_start(float32):
     assert approximation is None
 
 
-def test_advi_steps_move_the_adapting_chains_to_the_posterior(float32):
-    """A tuning budget this small cannot cross 5 units, so only the ADVI start gets there."""
+@pytest.mark.parametrize(
+    "advi_steps, start",
+    [(0, [0.0, 0.0]), (2000, [5.0, -5.0])],
+    ids=["initial_point", "advi_fit"],
+)
+def test_chains_start_at_the_advi_fit_or_the_initial_point(float32, advi_steps, start):
+    """With no warmup or burn-in, the first draw shows where each chain started."""
     with pm.Model() as model:
-        pm.Normal("x", mu=[5.0, -5.0], sigma=0.1, shape=2)
+        x = pm.Normal("x", mu=0.0, sigma=10.0, shape=2)
+        pm.Normal("y", mu=x, sigma=0.1, observed=np.array([5.0, -5.0], dtype="float32"))
 
     idata = fit_mlx_mclmc(
-        draws=200,
-        tune=30,
-        burn_in=10,
+        draws=4,
+        tune=0,
+        burn_in=0,
         chains=4,
         model=model,
-        adaptation=AdaptationSettings(advi_steps=2000),
+        adaptation=AdaptationSettings(advi_steps=advi_steps),
         random_seed=0,
         progressbar=False,
     )
 
-    np.testing.assert_allclose(
-        idata["posterior"]["x"].mean(dim=("chain", "draw")), [5.0, -5.0], atol=0.1
-    )
+    first_draws = idata["posterior"]["x"].isel(draw=0).values
+    np.testing.assert_allclose(first_draws, np.broadcast_to(start, first_draws.shape), atol=1.0)
 
 
 @pytest.mark.parametrize(
