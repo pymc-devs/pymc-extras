@@ -19,6 +19,7 @@ from pytensor.graph import (
     FunctionGraph,
     Variable,
     graph_inputs,
+    node_rewriter,
 )
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
@@ -375,15 +376,35 @@ def marginalize(
     return model_from_fgraph(fg, mutate_fgraph=True)
 
 
-def unmarginalize_fgraph(fg: FunctionGraph) -> None:
-    """Unmarginalize all MarginalRVs of a model fgraph, in place.
+def unmarginalize_fgraph(fg: FunctionGraph, var_names: Sequence[str] | None = None) -> None:
+    """Unmarginalize MarginalRVs of a model fgraph, in place.
 
     Each MarginalRV's generative inner graph is inlined (recursively — inlining
     exposes nested MarginalRVs, which are then inlined too) and its
     marginalized variable is restored as a model free RV, with the dependents
     rewired to the raw draws.
+
+    Parameters
+    ----------
+    fg : FunctionGraph
+        Model fgraph to unmarginalize.
+    var_names : sequence of str, optional
+        Names of the marginalized variables to restore. A nested variable is
+        only reached if every MarginalRV containing it is named too. If None,
+        all MarginalRVs are unmarginalized.
     """
-    in2out(local_unmarginalize, ignore_newtrees=False).apply(fg)
+    if var_names is None:
+        rewrite = local_unmarginalize
+    else:
+        selected_names = frozenset(var_names)
+
+        @node_rewriter(tracks=[MarginalRV])
+        def rewrite(fgraph, node):
+            if node.op.marginalized_name not in selected_names:
+                return None
+            return local_unmarginalize.transform(fgraph, node)
+
+    in2out(rewrite, ignore_newtrees=False).apply(fg)
 
 
 def unmarginalize(model: Model, rvs_to_unmarginalize: str | Sequence[str] | None = None) -> Model:
