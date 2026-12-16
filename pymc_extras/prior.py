@@ -908,7 +908,20 @@ class Prior:
             raise AttributeError("Can't change the distribution")
 
         self._distribution = distribution
+        # Resolve the classes once so validation and variable creation agree
+        # even if the name is re-registered later. Each creation path stores
+        # either its class or the error raised when the name is not available
+        # on that path.
         self.pymc_distribution = _resolve_any_distribution(distribution)
+        try:
+            self._regular_distribution = _get_pymc_distribution(distribution)
+        except UnsupportedDistributionError as error:
+            self._regular_distribution = error
+
+        try:
+            self._dim_distribution = _get_pymc_dim_distribution(distribution)
+        except UnsupportedDistributionError as error:
+            self._dim_distribution = error
 
     @property
     def transform(self) -> str | None:
@@ -1059,17 +1072,26 @@ class Prior:
         else:
             return self.dim_handler(value.create_variable(child_name), value.dims or ())
 
+    def _creation_distribution(self, xdist: bool) -> type:
+        """Return the distribution class resolved at construction time.
+
+        Variable creation does not re-resolve the name, so re-registering a
+        name after a `Prior` was built does not change existing instances.
+        When the name was not available on the requested path at construction
+        time, the error captured then is raised.
+        """
+        resolved = self._dim_distribution if xdist else self._regular_distribution
+        if isinstance(resolved, UnsupportedDistributionError):
+            raise resolved
+        return resolved
+
     def _create_centered_variable(self, name: str, xdist: bool = False):
         parameters = {
             param: self._create_parameter(param, value, name, xdist=xdist)
             for param, value in self.parameters.items()
         }
-        if xdist:
-            pymc_distribution = _get_pymc_dim_distribution(self.distribution)
-            core_dims_kwargs = {"core_dims": self.core_dims}
-        else:
-            pymc_distribution = _get_pymc_distribution(self.distribution)
-            core_dims_kwargs = {}
+        pymc_distribution = self._creation_distribution(xdist)
+        core_dims_kwargs = {"core_dims": self.core_dims} if xdist else {}
 
         return pymc_distribution(name, **parameters, **core_dims_kwargs, dims=self.dims)
 
@@ -1098,12 +1120,8 @@ class Prior:
             for param in self.parameters.keys()
             if param not in defaults
         }
-        if xdist:
-            pymc_distribution = _get_pymc_dim_distribution(self.distribution)
-            core_dims_kwargs = {"core_dims": self.core_dims}
-        else:
-            pymc_distribution = _get_pymc_distribution(self.distribution)
-            core_dims_kwargs = {}
+        pymc_distribution = self._creation_distribution(xdist)
+        core_dims_kwargs = {"core_dims": self.core_dims} if xdist else {}
 
         offset = pymc_distribution(
             f"{name}_offset",

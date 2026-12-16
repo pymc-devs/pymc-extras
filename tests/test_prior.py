@@ -891,13 +891,10 @@ def test_register_pymc_distribution_no_warning_for_unknown_name(
 def test_xdist_rejects_regular_only_registration(
     clear_custom_distributions,
 ) -> None:
-    # Skellam is only registered for the regular path
+    # Skellam is only registered for the regular path: xdist creation
+    # fails with the clear error, not a TypeError
     register_pymc_distribution("Skellam", Skellam)
 
-    with pytest.raises(UnsupportedDistributionError, match="xdist=True"):
-        pr._get_pymc_dim_distribution("Skellam")
-
-    # End-to-end: creation fails with the clear error, not a TypeError
     dist = Prior("Skellam", mu1=5, mu2=2, dims="m")
     with pytest.raises(UnsupportedDistributionError, match="xdist=True"):
         dist.sample_prior(coords={"m": ["A", "B"]}, xdist=True)
@@ -906,19 +903,40 @@ def test_xdist_rejects_regular_only_registration(
 def test_regular_rejects_dim_only_registration(
     clear_custom_distributions,
 ) -> None:
-    # MyNormal is only registered for the xdist path
+    # MyNormal is only registered for the xdist path: construction is
+    # lenient for parameter introspection, but regular variable creation
+    # fails with the clear error
     register_pymc_distribution("MyNormal", pmd.Normal)
 
-    with pytest.raises(UnsupportedDistributionError, match="without xdist=True"):
-        pr._get_pymc_distribution("MyNormal")
-
-    # Construction works: parameter introspection is lenient
     dist = Prior("MyNormal", mu=0, sigma=1, dims="m")
 
-    # Regular variable creation fails with the clear error
     with pm.Model(coords={"m": ["A", "B"]}):
         with pytest.raises(UnsupportedDistributionError, match="xdist"):
             dist.create_variable("x")
+
+
+def test_prior_keeps_class_resolved_at_construction(
+    clear_custom_distributions,
+) -> None:
+    # Re-registering a name after a Prior was built does not change the
+    # existing instance; only new instances pick up the new class
+    register_pymc_distribution("Foo", pm.Normal)
+    dist = Prior("Foo", mu=0, sigma=1, dims="m")
+
+    with pytest.warns(UserWarning, match="will be replaced by"):
+        register_pymc_distribution("Foo", pm.Exponential)
+
+    coords = {"m": ["A", "B"]}
+
+    # The existing Prior still creates variables with the class resolved at
+    # construction: Exponential would reject the Normal parameters
+    old = dist.sample_prior(coords=coords, draws=10)
+    assert old.variable.dims == ("chain", "draw", "m")
+
+    # A new Prior resolves the re-registered class: 'lam' is only valid for
+    # Exponential, so construction itself would fail with the old class
+    new = Prior("Foo", lam=1, dims="m").sample_prior(coords=coords, draws=10)
+    assert (new.variable >= 0).all()
 
 
 def test_xdist_end_to_end_with_dim_only_registration(
