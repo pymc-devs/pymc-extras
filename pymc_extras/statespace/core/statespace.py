@@ -14,7 +14,7 @@ from arviz import InferenceData
 from pymc.model import modelcontext
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.util import RandomState
-from pytensor import Variable, graph_replace
+from pytensor.graph import Variable, graph_replace
 from pytensor.graph.traversal import explicit_graph_inputs
 from rich.box import SIMPLE_HEAD
 from rich.console import Console

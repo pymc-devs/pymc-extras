@@ -7,8 +7,9 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
-from pytensor import Mode, Variable, config
+from pytensor import Mode, config
 from pytensor import tensor as pt
+from pytensor.graph import Variable
 
 from pymc_extras.statespace.core.properties import (
     Coord,
