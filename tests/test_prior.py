@@ -794,17 +794,66 @@ def test_register_pymc_distribution_with_dims(clear_custom_distributions) -> Non
     assert prior.variable.dims == ("chain", "draw", "match")
 
 
-def test_register_pymc_distribution_takes_precedence(
+def test_register_pymc_distribution_rejects_builtin_name(
     clear_custom_distributions,
 ) -> None:
-    # "Normal" also exists in the pymc namespace, but the registry wins
-    with pytest.warns(UserWarning, match="Overriding"):
+    # "Normal" also exists in the pymc namespace: registration is rejected
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
         register_pymc_distribution("Normal", pm.HalfNormal)
 
-    dist = Prior("Normal", sigma=1)
-    prior = dist.sample_prior(draws=50)
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
+        register_pymc_distribution("Normal", pmd.Normal)
 
-    assert np.all(prior.variable >= 0)
+    # The built-in name keeps working through both paths
+    assert Prior("Normal", sigma=1).sample_prior(draws=10) is not None
+    res = Prior("Normal", mu=0, sigma=1, dims="m").sample_prior(
+        coords={"m": ["A", "B"]}, draws=10, xdist=True
+    )
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
+def test_register_pymc_distribution_ignores_non_distribution_attributes(
+    clear_custom_distributions,
+) -> None:
+    # "dims" is a module attribute of pymc, not a distribution: no conflict
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        register_pymc_distribution("dims", Skellam)
+
+    dist = Prior("dims", mu1=5, mu2=2)
+    assert dist.sample_prior(draws=10) is not None
+
+
+def test_register_pymc_distribution_rejects_unnamed_dist_parameters(
+    clear_custom_distributions,
+) -> None:
+    # The Prior class reads parameter names from the 'dist' signature
+    class VarArgs:
+        @classmethod
+        def dist(cls, *args, **kwargs):
+            return pm.Normal.dist(*args, **kwargs)
+
+    with pytest.raises(TypeError, match="named parameters"):
+        register_pymc_distribution("VarArgs", VarArgs)
+
+
+def test_register_pymc_distribution_warns_on_reregistration(
+    clear_custom_distributions,
+) -> None:
+    class OtherSkellam:
+        @classmethod
+        def dist(cls, mu1, mu2):
+            return pm.Poisson.dist(mu=mu1 + mu2)
+
+    register_pymc_distribution("Skellam", Skellam)
+
+    with pytest.warns(UserWarning, match="will be replaced by"):
+        register_pymc_distribution("Skellam", OtherSkellam)
+
+    # Re-registering with the same class is silent
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        register_pymc_distribution("Skellam", OtherSkellam)
 
 
 def test_module_level_access_with_registered_distribution(
@@ -839,33 +888,7 @@ def test_register_pymc_distribution_no_warning_for_unknown_name(
         register_pymc_distribution("Skellam", Skellam)
 
 
-def test_register_pymc_distribution_auto_detects_dim_class(
-    clear_custom_distributions,
-) -> None:
-    # pmd.Normal is a DimDistribution: registered for xdist without a flag
-    register_pymc_distribution("MyNormal", pmd.Normal)
-
-    assert "MyNormal" in pr.CUSTOM_DIM_DISTRIBUTIONS
-    assert "MyNormal" not in pr.CUSTOM_DISTRIBUTIONS
-    assert pr._get_pymc_dim_distribution("MyNormal") is pmd.Normal
-
-
-def test_register_pymc_distribution_xdist_flag_validates_class(
-    clear_custom_distributions,
-) -> None:
-    # An xdist flag contradicting the class type is rejected at registration
-    with pytest.raises(TypeError, match="xdist"):
-        register_pymc_distribution("MyNormal", pmd.Normal, xdist=False)
-
-    with pytest.raises(TypeError, match="xdist"):
-        register_pymc_distribution("MyHalfNormal", pm.HalfNormal, xdist=True)
-
-    # An explicit xdist=True consistent with a DimDistribution is accepted
-    register_pymc_distribution("MyNormal", pmd.Normal, xdist=True)
-    assert "MyNormal" in pr.CUSTOM_DIM_DISTRIBUTIONS
-
-
-def test_xdist_lookup_rejects_regular_only_registration(
+def test_xdist_rejects_regular_only_registration(
     clear_custom_distributions,
 ) -> None:
     # Skellam is only registered for the regular path
@@ -880,7 +903,7 @@ def test_xdist_lookup_rejects_regular_only_registration(
         dist.sample_prior(coords={"m": ["A", "B"]}, xdist=True)
 
 
-def test_regular_lookup_rejects_dim_only_registration(
+def test_regular_rejects_dim_only_registration(
     clear_custom_distributions,
 ) -> None:
     # MyNormal is only registered for the xdist path
@@ -912,39 +935,20 @@ def test_xdist_end_to_end_with_dim_only_registration(
     assert res.variable.dims == ("chain", "draw", "m")
 
 
-def test_dim_registry_does_not_shadow_pymc_namespace(
-    clear_custom_distributions,
-) -> None:
-    # Only the dim variant registered: the regular path still resolves to
-    # the pymc namespace class, not the dim registry one
-    with pytest.warns(UserWarning, match="Overriding"):
-        register_pymc_distribution("Normal", pmd.Normal)
-
-    assert pr._get_pymc_distribution("Normal") is pm.Normal
-    assert pr._get_pymc_dim_distribution("Normal") is pmd.Normal
-
-
-def test_regular_registry_does_not_shadow_pymc_dims_namespace(
-    clear_custom_distributions,
-) -> None:
-    # Only the regular variant registered: the xdist path still resolves to
-    # the pymc.dims namespace class, not the regular registry one
-    with pytest.warns(UserWarning, match="Overriding"):
-        register_pymc_distribution("Normal", pm.Normal)
-
-    assert pr._get_pymc_distribution("Normal") is pm.Normal
-    assert pr._get_pymc_dim_distribution("Normal") is pmd.Normal
-
-
 def test_same_name_two_classes_one_per_path(clear_custom_distributions) -> None:
-    # Auto-detection routes each class to its own registry
-    with pytest.warns(UserWarning, match="Overriding"):
-        register_pymc_distribution("HalfNormal", pm.HalfNormal)
-    with pytest.warns(UserWarning, match="Overriding"):
-        register_pymc_distribution("HalfNormal", pmd.HalfNormal)
+    # A custom name can be registered for both paths: each registry keeps
+    # its own class, and re-registering the other path is not a conflict
+    register_pymc_distribution("MyHalfNormal", pm.HalfNormal)
+    register_pymc_distribution("MyHalfNormal", pmd.HalfNormal)
 
-    assert pr._get_pymc_distribution("HalfNormal") is pm.HalfNormal
-    assert pr._get_pymc_dim_distribution("HalfNormal") is pmd.HalfNormal
+    coords = {"m": ["A", "B"]}
+    dist = Prior("MyHalfNormal", sigma=1, dims="m")
+
+    res = dist.sample_prior(coords=coords, draws=10)
+    assert (res.variable >= 0).all()
+
+    res = dist.sample_prior(coords=coords, draws=10, xdist=True)
+    assert res.variable.dims == ("chain", "draw", "m")
 
 
 def test_custom_transform_comes_first() -> None:

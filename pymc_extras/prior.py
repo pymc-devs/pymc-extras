@@ -272,18 +272,18 @@ def _dims_to_str(obj: tuple[str, ...]) -> str:
     return "(" + ", ".join(f'"{i}"' if isinstance(i, str) else str(i) for i in obj) + ")"
 
 
-CUSTOM_DISTRIBUTIONS: dict[str, type[pm.Distribution]] = {}
-"""Registry of regular PyMC distributions for the `Prior` class."""
+CUSTOM_DISTRIBUTIONS: dict[str, type] = {}
+"""Registry of regular PyMC distributions for the `Prior` class.
+
+Holds classes with a `dist` classmethod: `pm.Distribution` subclasses,
+bare classes such as `pymc_extras.distributions.Skellam`, and wrappers.
+"""
 
 CUSTOM_DIM_DISTRIBUTIONS: dict[str, type[DimDistribution]] = {}
 """Registry of pymc.dims distributions for the `Prior` class, used with xdist=True."""
 
 
-def register_pymc_distribution(
-    name: str,
-    distribution: type[pm.Distribution] | type[DimDistribution],
-    xdist: bool | None = None,
-) -> None:
+def register_pymc_distribution(name: str, distribution: type) -> None:
     """Register a custom PyMC distribution to be used in the `Prior` class.
 
     The registry is picked from the class itself: a
@@ -295,19 +295,24 @@ def register_pymc_distribution(
     Parameters
     ----------
     name : str
-        The name of the distribution.
+        The name of the distribution. Must not already resolve to a
+        distribution in the `pymc` or `pymc.dims` namespace.
     distribution : type
         The distribution class. Must be a `pymc.dims.DimDistribution`
-        subclass or provide a `dist` classmethod.
-    xdist : bool, optional
-        Explicitly select the registry, mirroring the `xdist` parameter of
-        `create_variable`. Must agree with the class type when given; by
-        default the registry is inferred from the class.
+        subclass or provide a `dist` classmethod with named parameters.
 
     Notes
     -----
-    Registering a name that already resolves in the `pymc` or `pymc.dims`
-    namespace emits a `UserWarning`; the registration takes precedence.
+    Registering a name that already resolves to a distribution in the
+    `pymc` or `pymc.dims` namespace raises `ValueError`: the registry only
+    adds new names and does not override built-ins.
+
+    Re-registering a custom name with a different class emits a
+    `UserWarning`.
+
+    The `dist` classmethod of `distribution` must declare named parameters,
+    not only ``*args``/``**kwargs``: the `Prior` class reads the parameter
+    names from that signature to validate and pass parameters.
 
     Names that are already module attributes of `pymc_extras.prior` (such
     as "Censored") are not reachable through the module-level
@@ -355,26 +360,34 @@ def register_pymc_distribution(
             "'dist' classmethod; it cannot be used in the Prior class"
         )
 
-    if xdist is not None and xdist != is_dim:
+    if not _get_pymc_parameters(distribution):
         raise TypeError(
-            f"xdist={xdist} contradicts {distribution!r}: "
-            + (
-                "it is a pymc.dims.DimDistribution; use xdist=True or omit xdist"
-                if is_dim
-                else "xdist=True requires a pymc.dims.DimDistribution class; "
-                "omit xdist to register it for the regular path"
-            )
+            f"{distribution!r} does not declare named parameters in its "
+            "'dist' classmethod; the Prior class reads the parameter names "
+            "from that signature, so it cannot be used"
         )
 
     if is_dim:
-        registry, namespace = CUSTOM_DIM_DISTRIBUTIONS, pmd
+        registry, namespace, namespace_base = CUSTOM_DIM_DISTRIBUTIONS, pmd, pmd.DimDistribution
     else:
-        registry, namespace = CUSTOM_DISTRIBUTIONS, pm
+        registry, namespace, namespace_base = CUSTOM_DISTRIBUTIONS, pm, pm.Distribution
 
-    if hasattr(namespace, name):
+    namespace_distribution = getattr(namespace, name, None)
+    if isinstance(namespace_distribution, type) and issubclass(
+        namespace_distribution, namespace_base
+    ):
+        raise ValueError(
+            f"{name!r} already resolves to the distribution "
+            f"{namespace.__name__}.{namespace_distribution.__name__}; "
+            "register_pymc_distribution does not override built-in names, "
+            "use a different name"
+        )
+
+    existing = registry.get(name)
+    if existing is not None and existing is not distribution:
         warnings.warn(
-            f"Overriding {namespace.__name__}.{name}: "
-            f"{distribution.__name__} will be used in the Prior class",
+            f"Re-registering {name!r}: {existing.__name__} will be replaced by "
+            f"{distribution.__name__} in the Prior class",
             UserWarning,
             stacklevel=2,
         )
