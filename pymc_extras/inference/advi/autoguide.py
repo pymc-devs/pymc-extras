@@ -62,7 +62,7 @@ def get_value_shapes_and_dims(
 FitQuantities = dict[str, tuple[tuple[str, ...], np.ndarray]]
 
 
-def _detach_density_params(
+def detach_density_params(
     logq: pt.TensorVariable, draws: list[Variable], params: tuple[Variable, ...]
 ) -> pt.TensorVariable:
     """Detach ``params`` in the density of ``logq`` while keeping their path through ``draws``."""
@@ -147,7 +147,7 @@ class AutoGuideModel:
         logq = pt.sum([logp_term.sum() for logp_term in logp_terms.values()])
 
         if path_derivative_gradient:
-            logq = _detach_density_params(logq, draws=self.model.deterministics, params=self.params)
+            logq = detach_density_params(logq, draws=self.model.deterministics, params=self.params)
 
         return logq
 
@@ -290,7 +290,7 @@ class AutoFullRankGuideModel(AutoGuideModel):
         logq = logq.sum()
 
         if path_derivative_gradient:
-            logq = _detach_density_params(logq, draws=[latent], params=self.params)
+            logq = detach_density_params(logq, draws=[latent], params=self.params)
 
         return logq
 
@@ -404,7 +404,7 @@ class AutoLowRankGuideModel(AutoGuideModel):
         logq = -0.5 * quad - 0.5 * logdet - 0.5 * n_dim * np.log(2 * np.pi)
 
         if path_derivative_gradient:
-            logq = _detach_density_params(logq, draws=[u], params=self.params)
+            logq = detach_density_params(logq, draws=[u], params=self.params)
 
         return logq
 
