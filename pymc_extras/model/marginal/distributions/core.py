@@ -54,8 +54,8 @@ class MarginalRV(OpFromGraph, MeasurableOp):
             and self._marginalized_identity() == other._marginalized_identity()
         )
 
-    def __hash__(self):
-        return hash((super().__hash__(), self._marginalized_identity()))
+    # If this is excluded, __hash__ becomes None
+    __hash__ = OpFromGraph.__hash__
 
 
 @_support_point.register(MarginalRV)
