@@ -700,6 +700,18 @@ def test_unmarginalize():
     assert equivalent_models(unmarginal_sub_idx, marginalize(m, "idx"), canonicalize=True)
 
 
+def test_structurally_identical_nested_marginalized_rvs_keep_their_names():
+    # Regression test for #859
+    with pm.Model() as m:
+        for group in ("a", "b"):
+            idx = pm.Bernoulli(f"idx_{group}", p=0.6)
+            sub_idx = pm.Bernoulli(f"sub_idx_{group}", p=pt.as_tensor([0.3, 0.7])[idx])
+            pm.Normal(f"y_{group}", mu=idx + 2.0 * sub_idx)
+
+    marginal_m = marginalize(m, ["idx_a", "sub_idx_a", "idx_b", "sub_idx_b"])
+    assert equivalent_models(unmarginalize(marginal_m), m, canonicalize=True)
+
+
 def test_forward_after_sampling():
     # Regression test where forward graph was modified during sampling
     # Specifically `model.initial_point`, but we test the whole pipeline
