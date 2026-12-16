@@ -442,7 +442,8 @@ def _resolve_any_distribution(name: str) -> type:
 
     Tries the regular path first and then the pymc.dims path, so a `Prior`
     referencing a dim-only registered distribution can still be constructed.
-    Variable creation resolves strictly through its own path.
+    Variable creation uses the classes resolved once in the distribution
+    setter, not a fresh lookup of the name.
     """
     try:
         return _get_pymc_distribution(name)
