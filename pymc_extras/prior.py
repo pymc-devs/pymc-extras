@@ -2055,5 +2055,7 @@ def __getattr__(name: str):
     if name.startswith("__"):
         raise AttributeError(name)
 
-    _get_pymc_distribution(name)
+    # Resolve through either registry so a name registered only as a
+    # pymc.dims class works here the way it does in Prior()
+    _resolve_any_distribution(name)
     return partial(Prior, distribution=name)

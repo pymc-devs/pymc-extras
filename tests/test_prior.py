@@ -866,6 +866,20 @@ def test_module_level_access_with_registered_distribution(
     assert dist == Prior("Skellam", mu1=5, mu2=2)
 
 
+def test_module_level_access_with_dim_only_registration(
+    clear_custom_distributions,
+) -> None:
+    # A name registered only as a pymc.dims class is reachable through the
+    # module accessor, like it is through Prior()
+    register_pymc_distribution("MyNormal", pmd.Normal)
+
+    dist = pr.MyNormal(mu=0, sigma=1, dims="m")
+    assert dist == Prior("MyNormal", mu=0, sigma=1, dims="m")
+
+    res = dist.sample_prior(coords={"m": ["A", "B"]}, draws=5, xdist=True)
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
 def test_register_pymc_distribution_rejects_non_class(
     clear_custom_distributions,
 ) -> None:
