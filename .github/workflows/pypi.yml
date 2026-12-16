@@ -1,8 +1,6 @@
 name: PyPI
 
-# Read-only by default; the publish job elevates only what Trusted Publishing needs
-permissions:
-  contents: read
+permissions: {}
 
 on:
   pull_request:
