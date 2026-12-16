@@ -32,7 +32,7 @@ jobs:
         env:
           # Interpolations moved out of the inline python code (zizmor:
           # template-injection); the version to expect comes from the release tag
-          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && format('{0}', github.ref_name) || '' }}
+          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
             mkdir -p test-sdist
             cd test-sdist
@@ -44,7 +44,7 @@ jobs:
             cd ..
       - name: Check the bdist installs and imports
         env:
-          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && format('{0}', github.ref_name) || '' }}
+          EXPECTED_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
               mkdir -p test-bdist
               cd test-bdist
