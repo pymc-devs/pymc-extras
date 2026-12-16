@@ -868,8 +868,12 @@ class Prior:
     }
     """Available non-centered distributions and their default parameters."""
 
-    pymc_distribution: type[pm.Distribution]
-    """The PyMC distribution class."""
+    pymc_distribution: type
+    """The distribution class resolved at construction time.
+
+    Can also be a `pymc.dims` class when the name is only registered for
+    xdist usage.
+    """
 
     @validate_call
     def __init__(
