@@ -13,7 +13,8 @@ from pymc.model.fgraph import (
 from pymc.pytensorf import resolve_backend_compile_kwargs
 from pymc.sampling.forward import sample_posterior_predictive
 from pymc.util import RandomState
-from pytensor.graph import FunctionGraph, Variable
+from pytensor.graph import Apply, FunctionGraph, Variable
+from pytensor.graph.basic import clone_get_equiv
 from pytensor.graph.replace import graph_replace
 from xarray import DataTree
 
@@ -67,31 +68,58 @@ def conditional_fgraph(
     Variables recovered only to complete the chain rule are re-marginalized
     at the end.
     """
-    marginalized_rv_names = [op.marginalized_name for op in _walk_marginal_ops(fg)]
+    # The MarginalRVs of the marginal model are indexed once: the loop below only appends
+    # conditionals to fg, which leaves these nodes and their nesting as they are.
+    marginal_nodes: dict[str, Apply] = {}
+    marginal_group_names: dict[str, list[str]] = {}
+    marginalized_rv_names: list[str] = []
+    for node in fg.toposort():
+        if not isinstance(node.op, MarginalRV):
+            continue
+        group_names = [
+            node.op.marginalized_name,
+            *(op.marginalized_name for op in _walk_marginal_ops(node.op.fgraph)),
+        ]
+        marginal_nodes[group_names[0]] = node
+        for name in group_names:
+            marginal_group_names[name] = group_names
+        marginalized_rv_names.extend(group_names)
 
     # Check if all requested vars can be found directly in fg.
     # If any are nested, recover ALL vars via the chain-rule, then
     # re-marginalize the unwanted ones (the chain-rule model IS the joint
     # posterior, so Σ_unwanted p(all|y) = p(kept|y)).
-    all_direct = all(_find_marg_rv(fg, name) is not None for name in var_names_to_recover)
+    all_direct = all(name in marginal_nodes for name in var_names_to_recover)
     vars_to_add = var_names_to_recover if all_direct else list(marginalized_rv_names)
+
+    # Nested variables are rebuilt on scratch clones of the marginal model, taken from the inputs
+    # and outputs fg has before any conditional is added, so the clones and the rewrites run on
+    # them do not grow with the number of variables recovered so far.
+    marginal_inputs = list(fg.inputs)
+    marginal_outputs = list(fg.outputs)
 
     recovered: dict[str, Variable] = {}
     for var_name in vars_to_add:
-        marg_node = _find_marg_rv(fg, var_name)
+        marg_node = marginal_nodes.get(var_name)
         source_fg = fg
         remap = {}
         if marg_node is None:
-            # var_name was absorbed inside another MarginalRV (joint
-            # marginalization), so there is no node to dispatch on. Rebuild one
-            # on a scratch clone of the model IR: unmarginalize everything and
-            # re-marginalize var_name together with the not-yet-recovered
-            # variables. Those are all downstream (recovery is outermost-first),
-            # so they nest inside var_name's MarginalRV and are integrated out,
-            # while the recovered ones are left as conditioning free RVs — the
-            # chain-rule factor p(var_name | recovered, dependents).
-            source_fg, equiv = fg.clone_get_equiv(attach_feature=False)
-            unmarginalize_fgraph(source_fg)
+            # var_name was absorbed inside another MarginalRV (joint marginalization), so there
+            # is no node to dispatch on. Rebuild one on a scratch clone of the model IR:
+            # unmarginalize the top-level MarginalRV that contains var_name and re-marginalize
+            # var_name together with that group's not-yet-recovered variables. Those are all
+            # downstream (recovery is outermost-first), so they nest inside var_name's MarginalRV
+            # and are integrated out, while the recovered ones are left as conditioning free RVs:
+            # the chain-rule factor p(var_name | recovered, dependents). Every other top-level
+            # MarginalRV stays marginalized: a variable it integrates out is not an ancestor of
+            # var_name's dependents, or the two would share a top-level MarginalRV.
+            equiv = clone_get_equiv(marginal_inputs, marginal_outputs)
+            source_fg = FunctionGraph(
+                [equiv[inp] for inp in marginal_inputs],
+                [equiv[out] for out in marginal_outputs],
+                clone=False,
+            )
+            unmarginalize_fgraph(source_fg, var_names=marginal_group_names[var_name])
             clones = set(equiv.values())
             unmarginalized_vars = {
                 node.outputs[0].name: node.outputs[0]
