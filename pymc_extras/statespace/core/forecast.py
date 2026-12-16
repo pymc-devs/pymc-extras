@@ -464,7 +464,7 @@ def _build_forecast_model(
 
     with pm.Model(coords=temp_coords) as forecast_model:
         unpinned_matrices, grouped_outputs = ss_mod._kalman_filter_outputs_from_dummy_graph(
-            data_from_idata(idata, "constant_data"),
+            data_from_idata(idata, "observed_data"),
             coords=fit_coords,
             dims=fit_dims,
             exog=fit_exog,

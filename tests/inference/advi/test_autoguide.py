@@ -183,6 +183,32 @@ class TestAutoGuideModel:
         assert np.isfinite(result)
 
 
+@pytest.mark.parametrize(
+    "make_guide, loc_name",
+    [
+        (AutoDiagonalNormal, "x_loc"),
+        (AutoMultivariateNormal, "loc"),
+        (AutoLowRankMultivariateNormal, "loc"),
+    ],
+)
+def test_path_derivative_logq_keeps_the_gradient_through_the_draw(make_guide, loc_name):
+    with pm.Model() as model:
+        pm.Normal("x", 0, 1, shape=(3,))
+    guide = make_guide(model, random_seed=0)
+    logq = guide.stochastic_logq(path_derivative_gradient=True)
+
+    f = pytensor_function(
+        list(guide.params),
+        [guide.model["x"], pt.grad(logq, guide[loc_name])],
+        on_unused_input="ignore",
+    )
+    draw, loc_grad = f(*[guide.params_init_values[p] for p in guide.params])
+
+    # Every guide starts at loc 0 with covariance exp(2 * SCALE_INIT) * I. With the density's
+    # parameters held fixed, d/dloc log q(loc + noise) = -(draw - loc) / sigma^2.
+    np.testing.assert_allclose(loc_grad, -draw / np.exp(2 * SCALE_INIT))
+
+
 class TestAutoDiagonalNormalSampling:
     def test_samples_have_expected_variance(self, simple_model):
         """Samples from guide should have std ≈ exp(scale_init)."""
