@@ -23,7 +23,7 @@ from pytensor.graph import (
 )
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
-from pytensor.graph.traversal import ancestors, io_toposort
+from pytensor.graph.traversal import ancestors, apply_ancestors
 from pytensor.tensor import TensorVariable
 
 # Importing the distributions package registers the strategy rewrites
@@ -42,11 +42,10 @@ from pymc_extras.model.marginal.graph_analysis import (
 )
 from pymc_extras.model.marginal.rewrites import (
     DEFAULT_MINIMIZER_KWARGS,
-    DeferredLaplaceMarginalSubgraph,
-    DeferredMarginalSubgraph,
     LaplaceMarginalSubgraph,
+    MarginalMarker,
     MarginalSubgraph,
-    MarginalSubgraphBase,
+    OuterMarginalSubgraph,
     local_unmarginalize,
     marginalize_rewrites_db,
 )
@@ -109,9 +108,9 @@ def _replace_marginal_subgraph(
     # Unwrap ModelValuedVar inside the subgraph so the interior only
     # references raw RVs. This prevents cycles when rv_to_marginalize
     # is replaced by the MS output below.
-    subgraph_nodes = set(io_toposort(boundary, subgraph_outputs))
+    subgraph_nodes = set(apply_ancestors(subgraph_outputs, blockers=boundary))
     # TODO: Use the existing rewrite once we have rewrite_subgraph code:
-    for node in list(subgraph_nodes):
+    for node in subgraph_nodes:
         if not isinstance(node.op, ModelValuedVar):
             continue
         model_var = node.outputs[0]
@@ -120,33 +119,23 @@ def _replace_marginal_subgraph(
             if client_node in subgraph_nodes:
                 fgraph.change_node_input(client_node, client_idx, raw_rv, import_missing=True)
 
-    marginalized_dims = rv_to_marginalize.owner.op.dims
-    n_dep = len(dependent_rvs)
-
-    has_nested = any(
-        rd.owner is not None and isinstance(rd.owner.op, MarginalSubgraphBase) for rd in raw_deps
-    )
-
-    output_types = [out.type for out in subgraph_outputs]
-    if laplace_options is not None:
-        # Q goes last so the logp implementation can pop it back
-        boundary.append(laplace_options["Q"])
-        cls = DeferredLaplaceMarginalSubgraph if has_nested else LaplaceMarginalSubgraph
-        op = cls(
-            n_dependent_rvs=n_dep,
-            marginalized_name=rv_to_marginalize.name,
-            marginalized_dims=marginalized_dims,
-            output_types=output_types,
-            minimizer_kwargs=laplace_options["minimizer_kwargs"],
-        )
+    if laplace_options is None:
+        cls = MarginalSubgraph
+        kwargs = {}
     else:
-        cls = DeferredMarginalSubgraph if has_nested else MarginalSubgraph
-        op = cls(
-            n_dependent_rvs=n_dep,
-            marginalized_name=rv_to_marginalize.name,
-            marginalized_dims=marginalized_dims,
-            output_types=output_types,
-        )
+        # Q goes last so the logp implementation can pop it back.
+        boundary.append(laplace_options["Q"])
+        cls = LaplaceMarginalSubgraph
+        kwargs = {"minimizer_kwargs": laplace_options["minimizer_kwargs"]}
+
+    op = cls(
+        n_dependent_rvs=len(dependent_rvs),
+        marginalized_name=rv_to_marginalize.name,
+        marginalized_dims=rv_to_marginalize.owner.op.dims,
+        **kwargs,
+    )
+    if any(isinstance(node.op, MarginalMarker) for node in subgraph_nodes):
+        op = OuterMarginalSubgraph(op)
 
     new_outputs = op(*subgraph_outputs, *boundary, return_list=True)
 
@@ -180,8 +169,8 @@ def marginalize_fgraph(
 
     Each variable (processed in reverse topological order: clients before
     their ancestors) has the subgraph connecting it to its dependents wrapped
-    behind a flat marker Op delimiting its Markov blanket — a deferred marker
-    when the dependents are still markers themselves. The marginal rewrite
+    behind a flat marker Op delimiting its Markov blanket. An outer marker
+    waits for any markers within that blanket to resolve. The marginal rewrite
     database then resolves each marker into a typed MarginalRV (enumeration,
     conjugacy, Laplace, ...), inside-out. A marker no rewrite claims raises
     NotImplementedError.
@@ -255,7 +244,7 @@ def marginalize_fgraph(
     rewriter = marginalize_rewrites_db.query(rewrite_query)
     rewriter.rewrite(fg)
 
-    remaining = [node for node in fg.toposort() if isinstance(node.op, MarginalSubgraphBase)]
+    remaining = [node for node in fg.toposort() if isinstance(node.op, MarginalMarker)]
     for node in remaining:
         marginalized_rv = node.inputs[0]
         n_dep = node.op.n_dependent_rvs

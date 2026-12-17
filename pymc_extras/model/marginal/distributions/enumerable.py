@@ -26,7 +26,7 @@ from pymc_extras.model.marginal.graph_analysis import (
 )
 from pymc_extras.model.marginal.rewrites import (
     MarginalSubgraph,
-    extract_marginal_subgraph,
+    build_marginal_rv,
     marginal_ir_rewrites_db,
 )
 
@@ -313,21 +313,11 @@ def finite_discrete_marginalized_conditional(op, inputs, dep_rvs):
     return sample_graph
 
 
-def build_enumerable_marginal_rv(node, inputs, outputs, constructor):
-    """Build an :class:`EnumerableMarginalRV` of type ``constructor`` from a marginal subgraph.
-
-    Shared by the per-distribution rewriters (e.g. finite discrete and DiscreteMarkovChain).
-    Computes the dependent-RV dim connections, instantiates the typed op, and returns the
-    replacement outptus aligned with ``node``.
-    """
-    op = node.op
-    n_dep = op.n_dependent_rvs
-    marginalized_rv = outputs[0]
-
+def build_enumerable_marginal_rv(node, constructor):
+    """Compute dimension connections shared by finite discrete and Markov chain strategies."""
+    (marginalized_rv, *dependents), _ = node.op.split_node_inputs(node)
     try:
-        dependent_rvs_dim_connections = subgraph_batch_dim_connection(
-            marginalized_rv, outputs[1 : 1 + n_dep]
-        )
+        dependent_rvs_dim_connections = subgraph_batch_dim_connection(marginalized_rv, dependents)
     except (ValueError, NotImplementedError) as e:
         raise type(e)(
             "The graph between the marginalized and dependent RVs cannot be marginalized efficiently. "
@@ -335,28 +325,15 @@ def build_enumerable_marginal_rv(node, inputs, outputs, constructor):
             f"them separately. {e}"
         ) from e
 
-    typed_op = constructor(
-        inputs=inputs,
-        outputs=outputs,
-        dims_connections=dependent_rvs_dim_connections,
-        marginalized_name=op.marginalized_name,
-        marginalized_dims=op.marginalized_dims,
-        n_dependent_rvs=n_dep,
-    )
-
-    new_outputs = typed_op(*inputs)
-    if not isinstance(new_outputs, list):
-        new_outputs = list(new_outputs)
-    return new_outputs[: len(node.outputs)]
+    return build_marginal_rv(node, constructor, dims_connections=dependent_rvs_dim_connections)
 
 
 @node_rewriter(tracks=[MarginalSubgraph])
 def finite_discrete_marginal(fgraph, node):
-    inputs, outputs = extract_marginal_subgraph(node)
-    marginalized_rv_op = outputs[0].owner.op
+    marginalized_rv_op = node.inputs[0].owner.op
     if not isinstance(marginalized_rv_op, Bernoulli | Categorical | DiscreteUniform):
         return None
-    return build_enumerable_marginal_rv(node, inputs, outputs, MarginalFiniteDiscreteRV)
+    return build_enumerable_marginal_rv(node, MarginalFiniteDiscreteRV)
 
 
 marginal_ir_rewrites_db.register("finite_discrete_marginal", finite_discrete_marginal, "basic")
