@@ -1,6 +1,10 @@
+from unittest import mock
+
 import numpy as np
 import pymc as pm
 import pytest
+
+from pymc.tuning.scipy_interface import scipy_optimize_funcs_from_loss as funcs
 
 import pymc_extras as pmx
 
@@ -48,19 +52,32 @@ def test_fit_dadvi_outside_model_context():
         sigma = pm.Exponential("sigma", 1)
         y_hat = pm.Normal("y_hat", mu=mu, sigma=sigma, observed=np.random.normal(size=10))
 
-    with pytest.warns(FutureWarning, match="`gradient_backend` is deprecated"):
-        idata = fit_dadvi(
-            model=m,
-            optimizer_method="L-BFGS-B",
-            use_grad=True,
-            gradient_backend="pytensor",
-            progressbar=False,
-            n_draws=100,
-        )
+    idata = fit_dadvi(
+        model=m,
+        optimizer_method="L-BFGS-B",
+        use_grad=True,
+        progressbar=False,
+        n_draws=100,
+    )
 
     assert hasattr(idata, "posterior")
     assert hasattr(idata, "optimizer_result")
     assert idata.posterior["mu"].shape == (1, 100)
+
+
+def test_fit_dadvi_deprecated_gradient_backend():
+    pytest.importorskip("jax")
+    from pytensor.link.jax import JAXLinker
+
+    with pm.Model():
+        pm.Normal("mu")
+        with (
+            pytest.warns(FutureWarning, match="`gradient_backend` is deprecated"),
+            mock.patch(f"{fit_dadvi.__module__}.scipy_optimize_funcs_from_loss", wraps=funcs) as f,
+        ):
+            # At this seed trust-ncg returns a JAX array
+            fit_dadvi(gradient_backend="jax", random_seed=2, progressbar=False, n_draws=10)
+    assert isinstance(f.call_args.kwargs["compile_kwargs"]["mode"].linker, JAXLinker)
 
 
 @pytest.mark.parametrize(
