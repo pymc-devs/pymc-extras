@@ -5,92 +5,98 @@ Extending marginalization
 composable pieces, so new conjugate pairs and approximations can be added
 without changing the graph machinery.
 
-All code lives under ``pymc_extras/model/marginal/``, organized along two
-seams. By *operation*: ``marginalize.py`` holds
-:func:`~pymc_extras.marginal.marginalize` and ``unmarginalize``;
-``conditional.py`` holds ``conditional`` and ``recover``. By *strategy*:
-each kind of marginalization is one module under
-``distributions/`` (``enumerable.py``, ``laplace.py``, ``normal.py``)
-containing its ``MarginalRV`` subclass, the rewrite that recognizes it, its
-logp, and (optionally) its conditional. ``rewrites.py`` holds only the
-strategy-agnostic machinery: the marker Ops, the rewrite database, and the
-nesting/re-marginalization rewrites. A new marginalization is therefore one
-new module under ``distributions/`` — no existing file needs to change.
+The implementation lives in ``pymc_extras/model/marginal/``.
+The public operations in ``marginalize.py`` and ``conditional.py`` work on the model's :class:`~pytensor.graph.fg.FunctionGraph`,
+obtained via :func:`pymc.model.fgraph.fgraph_from_model`.
+Their graph-level counterparts (``marginalize_fgraph``, ``unmarginalize_fgraph`` and ``conditional_fgraph``)
+can be composed without converting back to a model between operations.
+
+``rewrites.py`` defines the markers and the rewrite database.
+Each module under ``distributions/`` implements a strategy, including its ``MarginalRV`` subclass,
+the rewrite that recognizes it, its logp and optionally its conditional.
 
 How marginalization works
 -------------------------
 
-``marginalize`` operates on the model's
-:class:`~pytensor.graph.fg.FunctionGraph` representation (obtained via
-:func:`pymc.model.fgraph.fgraph_from_model`). The model-level functions are
-thin wrappers around fgraph-level implementations (``marginalize_fgraph``,
-``unmarginalize_fgraph``, ``conditional_fgraph``) that compose without model
-round-trips. Marginalization happens in two stages:
+Mark the subgraphs
+~~~~~~~~~~~~~~~~~~
 
-1. **Marking.** For each variable to marginalize, the subgraph connecting it
-   to its dependent RVs is wrapped behind a ``MarginalSubgraph`` marker
-   ``Op`` (in ``rewrites.py``). The marker delimits the variable's Markov
-   blanket: its children (the dependent RVs) are the subgraph outputs, and
-   its parents together with the children's other parents form the boundary
-   inputs. Given the boundary, the marginalized variable is conditionally
-   independent of the rest of the model, so rewrites can reason about the
-   marker locally. The marker itself is type-agnostic — it knows nothing
-   about distributions.
+``marginalize`` first identifies **what to marginalize**.
+It chooses **how to marginalize it** when the rewrites run.
 
-2. **Resolution.** The ``marginal_rewrites_db`` (a pytensor
-   ``EquilibriumDB``) is run on the graph.
-   Each registered rewrite inspects ``MarginalSubgraph`` nodes and, when it
-   recognizes a pattern it can handle (e.g. a finite discrete variable, or a
-   Normal whose dependent is also Normal), replaces the marker with a typed
-   ``MarginalRV``. If no rewrite claims a marker, ``marginalize`` raises
-   ``NotImplementedError``.
+Consider a model ``x → z → y`` with two discrete variables ``x`` and ``z``.
+To marginalize both, we work backwards from the dependents.
+We first mark the subgraph for ``z`` and its dependent ``y``, with ``x`` on the boundary.
+We then mark the subgraph for ``x``, which now contains the marker for ``z``.
+The inner marginalization will give us the distribution of ``y`` given ``x`` that we need for marginalizing ``x``.
 
-A ``MarginalRV`` (in ``distributions/core.py``) is an
-:class:`~pytensor.compile.builders.OpFromGraph` that is also a PyMC
-``MeasurableOp``. Its inner graph is the original *generative* subgraph —
-it still draws the marginalized variable and the dependents given it, so
-forward sampling (``pm.sample_prior_predictive``) works unchanged. What makes
-it "marginal" is its logp implementation:
+Each ``MarginalMarker`` delimits the target's Markov blanket.
+Its inputs are ``[target, *dependents, *boundary]``.
+The boundary includes the target's parents and the dependents' other parents.
+The marker produces one output for the target and one for each dependent, preserving their types.
+The subgraph itself stays in the model graph, so rewrites can inspect it transparently.
 
-* Each ``MarginalRV`` subclass registers a ``_logprob`` dispatch that returns
-  the **marginal** logp of the dependent values, with the marginalized
-  variable integrated/summed out.
-* Optionally, it also registers ``marginalized_conditional``, which builds
-  ``p(marginalized | dependents)``. This is what powers
-  :func:`~pymc_extras.marginal.conditional` and
-  :func:`~pymc_extras.marginal.recover`.
+Resolve the markers from the inside out
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For ``MarginalLaplaceRV``, this reverse factor is a Gaussian approximation,
-not generally the exact conditional posterior. ``conditional`` and ``recover``
-use the posterior mode as its mean and precision
-``Q - Hessian(log_likelihood)`` evaluated at that mode. The mode and curvature
-condition on supplied dependent and current parent values, using optimizer
-settings stored by ``marginalize``. Recovery is exact for Gaussian conditionals;
-nonlinear likelihoods retain the local Gaussian approximation's limitations.
-``fit_INLA`` uses this recovery when ``return_latent_posteriors=True``.
+A ``MarginalStrategyMarker`` describes **which marginalization to perform**.
+``MarginalSubgraph`` lets the distribution-specific rewrites choose a strategy.
+``LaplaceMarginalSubgraph`` requests a Laplace approximation.
 
-:func:`~pymc_extras.marginal.unmarginalize` is fully generic: it just inlines
-the ``OpFromGraph`` and restores the marginalized variable as a free RV, so
-new marginalizations get it for free.
+A ``MarginalMarkerWrapper`` describes **what must happen first**.
+In the example above, the marker for ``x`` waits for the marginalization of ``z``.
+
+.. code-block:: python
+
+   OuterMarginalSubgraph(MarginalSubgraph(...))
+
+Only the outermost marker in this expression is an Op in the graph.
+Each wrapper stores the next marker in ``wrapped_marker``.
+After canonicalization, the rewrites in ``marginal_ir_rewrites_db`` process the request in the
+order encoded by the markers.
+
+1. ``OuterMarginalSubgraph`` waits until the marker for ``z`` has become a ``MarginalRV``.
+   It then exposes ``MarginalSubgraph`` on the same inputs.
+2. A strategy recognizes the distribution of ``x`` and calls ``build_marginal_rv``.
+   This collects the RNG updates and builds a typed ``MarginalRV`` with the model metadata needed for recovery.
+
+A subgraph with no nested marginalizations starts at step 2.
+If any marker remains after rewriting, ``marginalize`` raises ``NotImplementedError``.
+
+What a resolved marginal represents
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``MarginalRV`` (in ``distributions/core.py``) is an :class:`~pytensor.compile.builders.OpFromGraph`
+as well as a PyMC ``MeasurableOp``.
+Its inner graph is the original *generative* subgraph — it still draws the marginalized variable and
+the dependents given it, so forward sampling (``pm.sample_prior_predictive``) works unchanged.
+What makes it "marginal" is its logp implementation:
+
+* Each ``MarginalRV`` subclass registers a ``_logprob`` dispatch that returns the **marginal** logp
+  of the dependent values, with the marginalized variable integrated/summed out.
+* Optionally, it also registers ``marginalized_conditional``, which builds ``p(marginalized | dependents)``.
+  This is what powers :func:`~pymc_extras.marginal.conditional` and :func:`~pymc_extras.marginal.recover`.
+
+Some strategies, such as Laplace, approximate the marginal logp and the conditional posterior.
+
+:func:`~pymc_extras.marginal.unmarginalize` is fully generic: it just inlines the ``OpFromGraph``
+and restores the marginalized variable as a free RV, so new marginalizations get it for free.
 
 Adding a new marginalization
 ----------------------------
 
-The example below adds Gamma-Poisson marginalization for the simplest
-possible case — a *scalar* Gamma that is *directly* the rate of a single
-Poisson:
+The example below adds Gamma-Poisson marginalization for the simplest possible case — a *scalar*
+Gamma that is *directly* the rate of a single Poisson:
 
 .. math::
 
    z \sim \text{Gamma}(\alpha, \beta), \quad y \sim \text{Poisson}(z)
 
-The marginal of :math:`y` is
-:math:`\text{NegativeBinomial}(\alpha, \beta / (\beta + 1))` and the
-conditional is the conjugate posterior
-:math:`z \mid y \sim \text{Gamma}(\alpha + y, \beta + 1)`.
+The marginal of :math:`y` is :math:`\text{NegativeBinomial}(\alpha, \beta / (\beta + 1))` and the
+conditional is the conjugate posterior :math:`z \mid y \sim \text{Gamma}(\alpha + y, \beta + 1)`.
 
-1. **Subclass** ``MarginalRV``. The inner graph outputs are laid out as
-   ``[marginalized_rv, *dependent_rvs, *rng_updates]``:
+1. **Subclass** ``MarginalRV``.
+   The inner graph outputs are laid out as ``[marginalized_rv, *dependent_rvs, *rng_updates]``:
 
    .. code-block:: python
 
@@ -100,19 +106,11 @@ conditional is the conjugate posterior
       class GammaPoissonMarginalRV(MarginalRV):
           """Marginalized Gamma-Poisson pair."""
 
-          def __init__(self, *args, marginalized_dims, **kwargs):
-              self.marginalized_dims = marginalized_dims
-              self.n_dependent_rvs = 1
-              super().__init__(*args, **kwargs)
-
-2. **Write the rewrite** that recognizes the pattern. It tracks
-   ``MarginalSubgraph`` and uses ``extract_marginal_subgraph`` to get the
-   subgraph's inputs/outputs (RNG updates included). Make the pattern match
-   as restrictive as needed to keep the implementation simple — here we
-   require a scalar Gamma used directly as the Poisson rate, which sidesteps
-   transformed parameters and batch-dimension bookkeeping entirely. Return
-   ``None`` whenever the pattern does not apply, so other rewrites get a
-   chance:
+2. **Write the rewrite** that recognizes the pattern.
+   The marker's first inputs are the marginalized RV and its dependents.
+   Here we require a scalar Gamma used directly as the Poisson rate.
+   On a match, call ``build_marginal_rv`` to supply the boundary inputs, RNG updates and model metadata.
+   If your rewrite cannot handle the subgraph, return ``None`` so other strategies can try.
 
    .. code-block:: python
 
@@ -121,8 +119,8 @@ conditional is the conjugate posterior
 
       from pymc_extras.model.marginal.rewrites import (
           MarginalSubgraph,
-          extract_marginal_subgraph,
-          marginal_rewrites_db,
+          build_marginal_rv,
+          marginal_ir_rewrites_db,
       )
 
 
@@ -131,8 +129,7 @@ conditional is the conjugate posterior
           if node.op.n_dependent_rvs != 1:
               return None
 
-          inputs, outputs = extract_marginal_subgraph(node)
-          marginalized_rv, dependent_rv = outputs[:2]
+          marginalized_rv, dependent_rv = node.inputs[:2]
 
           if not (
               isinstance(marginalized_rv.owner.op, Gamma)
@@ -145,32 +142,19 @@ conditional is the conjugate posterior
           if poisson_mu is not marginalized_rv:
               return None
 
-          typed_op = GammaPoissonMarginalRV(
-              inputs=inputs,
-              outputs=outputs,
-              marginalized_dims=node.op.marginalized_dims,
-          )
-          new_outputs = typed_op(*inputs)
-          return list(new_outputs)[: len(node.outputs)]
+          return build_marginal_rv(node, GammaPoissonMarginalRV)
 
 
-      marginal_rewrites_db.register(
+      marginal_ir_rewrites_db.register(
           "gamma_poisson_marginal", gamma_poisson_marginal, "basic"
       )
 
-   Because the database is an ``EquilibriumDB``, rewrites run in no
-   particular order and repeatedly until the graph stabilizes. Be
-   conservative in what you match, and decline (``return None``) rather than
-   raise when unsure — raising is reserved for patterns that are recognizably
-   yours but unsupported (see ``finite_discrete_marginal`` in
-   ``distributions/enumerable.py`` for an example).
-
-3. **Register the marginal logp.** Use ``inline_ofg_outputs`` to recover the
-   inner generative graph expressed over the node's actual inputs, extract
-   the parameters, and return the logp of the dependent values with the
-   marginalized variable integrated out. Note that ``dist_params`` returns
-   the *backend* parametrization — for Gamma that is ``(alpha, scale)``, not
-   ``(alpha, beta)``:
+3. **Register the marginal logp.**
+   Use ``inline_ofg_outputs`` to recover the inner generative graph expressed over the node's
+   actual inputs, extract the parameters, and return the logp of the dependent values with the
+   marginalized variable integrated out.
+   Note that ``dist_params`` returns the *backend* parametrization — for Gamma that is
+   ``(alpha, scale)``, not ``(alpha, beta)``:
 
    .. code-block:: python
 
@@ -189,14 +173,12 @@ conditional is the conjugate posterior
           beta = 1 / scale
           return logp(NegativeBinomial.dist(n=alpha, p=beta / (beta + 1)), value)
 
-4. **(Optional) Register the conditional** to support
-   :func:`~pymc_extras.marginal.conditional` and
-   :func:`~pymc_extras.marginal.recover`. It receives the node's ``inputs``
-   and the ``dep_rvs`` the dependents are conditioned on (model variables
-   or observed data, already in the caller's graph space) and returns a
-   random variable distributed as ``p(marginalized | dependents)``, expressed
-   over them (see the docstring of ``marginalized_conditional`` in
-   ``distributions/core.py`` for the full contract):
+4. **(Optional) Register the conditional** to support :func:`~pymc_extras.marginal.conditional` and
+   :func:`~pymc_extras.marginal.recover`.
+   It receives the node's ``inputs`` and the ``dep_rvs`` the dependents are conditioned on (model
+   variables or observed data, already in the caller's graph space) and returns a random variable
+   distributed as ``p(marginalized | dependents)``, expressed over them (see the docstring of
+   ``marginalized_conditional`` in ``distributions/core.py`` for the full contract):
 
    .. code-block:: python
 
@@ -212,8 +194,7 @@ conditional is the conjugate posterior
           [dep_rv] = dep_rvs
           return Gamma.dist(alpha + dep_rv, beta + 1)
 
-   Without this registration everything else works;
-   ``conditional``/``recover`` will raise for your variable.
+   Without this registration everything else works; ``conditional``/``recover`` will raise for your variable.
 
 That's the whole extension:
 
@@ -229,42 +210,32 @@ That's the whole extension:
    marg_m = marginalize(m, [z])  # y is now NegativeBinomial under the hood
    cond_m = conditional(marg_m)  # z is back, as Gamma(2 + 4, 3 + 1)
 
-For a real-world template handling broadcasting and parameter pattern
-matching (recognizing the dependent's parameter as an affine function of the
-marginalized variable and extracting its components) see
-``NormalNormalMarginalRV`` (``distributions/normal.py``) and its rewrite.
+For a real-world template handling broadcasting and parameter pattern matching (recognizing the
+dependent's parameter as an affine function of the marginalized variable and extracting its
+components) see ``NormalNormalMarginalRV`` (``distributions/normal.py``) and its rewrite.
 
 Other things you get (or must check) for free
 ---------------------------------------------
 
-* **Support points** for initialization are derived generically from the
-  inner graph (``_support_point_marginal_rv`` in ``distributions/core.py``).
-* **Nested marginalization** is handled generically. Within one
-  ``marginalize`` call, a marker whose dependents come from other markers is
-  created as a *deferred* variant that your rewrite never sees; it is
-  promoted once the inner markers resolve. Across calls,
-  ``remarginalize_absorbed_dependent`` inlines the committed ``MarginalRV``
-  and re-marks both subgraphs, preserving each marginalization's settings.
-  Either way, your rewrite only ever sees ready markers with resolved
-  dependents. ``conditional``/``recover`` reuse the same machinery to rebuild
-  a MarginalRV for nested variables, so your ``marginalized_conditional``
-  registration covers them automatically.
-* **User-provided settings**: there is currently no extension hook for
-  passing options from the ``marginalize`` call to a rewrite. The Laplace
-  settings (precision matrix ``Q``, minimizer options) are piped explicitly
-  through ``marginalize`` into a dedicated marker class
-  (``LaplaceMarginalSubgraph`` and its deferred counterpart in
-  ``rewrites.py``). A marginalization that needs settings has to extend that
-  piping in the codebase — it cannot be composed purely from the outside.
-* **Batched dependencies**: if your marginalization needs to reason about
-  how batch dimensions of the marginalized variable map onto the dependents
-  (as the finite discrete case does), use
+* **Support points** for initialization are derived generically from the inner graph
+  (``_support_point_marginal_rv`` in ``distributions/core.py``).
+* **Successive calls** can target a dependent that an earlier call already absorbed.
+  ``remarginalize_absorbed_dependent`` inlines the earlier ``MarginalRV`` and marks both subgraphs
+  again, preserving each marginalization's settings.
+  ``conditional`` and ``recover`` reuse the same machinery to rebuild a ``MarginalRV`` for nested variables.
+* **User-provided settings**: there is currently no extension hook for passing options from the
+  ``marginalize`` call to a rewrite.
+  The Laplace settings (precision matrix ``Q``, minimizer options) are piped explicitly through
+  ``marginalize`` into ``LaplaceMarginalSubgraph`` in ``rewrites.py``.
+  A marginalization that needs settings has to extend that piping in the codebase — it cannot be
+  composed purely from the outside.
+* **Batched dependencies**: if your marginalization needs to reason about how batch dimensions of
+  the marginalized variable map onto the dependents (as the finite discrete case does), use
   ``subgraph_batch_dim_connection`` from ``graph_analysis.py``.
 
 Tests live in ``tests/model/marginal/`` and mirror the source layout: generic
 ``marginalize``/``conditional`` mechanics in ``test_marginalize.py`` /
-``test_conditional.py``, and one file per strategy for the math
-(``test_enumerable.py``, ``test_laplace.py``, ``test_normal.py``).
-``test_normal.py`` shows the expected coverage for a new marginalization:
-the marginal logp against a reference, the unsupported-pattern error, and the
-conditional/``recover`` round-trip.
+``test_conditional.py``, and one file per strategy for the math (``test_enumerable.py``,
+``test_laplace.py``, ``test_normal.py``).
+``test_normal.py`` shows the expected coverage for a new marginalization: the marginal logp against
+a reference, the unsupported-pattern error, and the conditional/``recover`` round-trip.

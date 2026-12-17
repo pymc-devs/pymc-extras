@@ -16,7 +16,7 @@ from pymc_extras.model.marginal.distributions.core import (
 )
 from pymc_extras.model.marginal.rewrites import (
     MarginalSubgraph,
-    extract_marginal_subgraph,
+    build_marginal_rv,
     marginal_ir_rewrites_db,
 )
 
@@ -62,10 +62,6 @@ class NormalNormalMarginalRV(MarginalRV):
 
     Inner graph: [marginalized_normal, dependent_normal, *rng_updates]
     """
-
-    def __init__(self, *args, **kwargs):
-        # Normal-Normal conjugacy always has exactly one dependent RV
-        super().__init__(*args, n_dependent_rvs=1, **kwargs)
 
 
 @_logprob.register(NormalNormalMarginalRV)
@@ -126,9 +122,7 @@ def normal_normal_marginal_rewrite(fgraph, node):
     if op.n_dependent_rvs != 1:
         return None
 
-    inputs, outputs = extract_marginal_subgraph(node)
-    marginalized_rv = outputs[0]
-    dependent_rv = outputs[1]
+    marginalized_rv, dependent_rv = node.inputs[:2]
 
     if not (
         isinstance(marginalized_rv.owner.op, Normal) and isinstance(dependent_rv.owner.op, Normal)
@@ -157,17 +151,7 @@ def normal_normal_marginal_rewrite(fgraph, node):
     if coeffs is None or coeffs[1] is None:
         return None
 
-    typed_op = NormalNormalMarginalRV(
-        inputs=inputs,
-        outputs=outputs,
-        marginalized_name=op.marginalized_name,
-        marginalized_dims=op.marginalized_dims,
-    )
-
-    new_outputs = typed_op(*inputs)
-    if not isinstance(new_outputs, list):
-        new_outputs = list(new_outputs)
-    return new_outputs[: len(node.outputs)]
+    return build_marginal_rv(node, NormalNormalMarginalRV)
 
 
 marginal_ir_rewrites_db.register("normal_normal_marginal", normal_normal_marginal_rewrite, "basic")

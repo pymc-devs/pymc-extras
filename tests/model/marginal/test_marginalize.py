@@ -16,6 +16,11 @@ from scipy.special import logsumexp
 
 from pymc_extras.marginal import marginalize, unmarginalize
 from pymc_extras.model.marginal.distributions.core import MarginalRV
+from pymc_extras.model.marginal.rewrites import (
+    MarginalSubgraph,
+    OuterMarginalSubgraph,
+    unwrap_outer_marginal_subgraph,
+)
 from pymc_extras.utils.model_equivalence import equal_computations_up_to_root, equivalent_models
 
 # FIXME: A Blockwise of Reshape should be rewritten into a Reshape, as it's rather inneficient
@@ -185,6 +190,25 @@ def test_many_to_one_marginalized_rvs():
     np.testing.assert_allclose(np.exp(logp_fn({"z": 0})), 0.9 * 0.7)
     np.testing.assert_allclose(np.exp(logp_fn({"z": 1})), 0.9 * 0.3 + 0.1 * 0.7)
     np.testing.assert_allclose(np.exp(logp_fn({"z": 2})), 0.1 * 0.3)
+
+
+def test_outer_marker_waits_only_for_markers_inside_its_boundary():
+    x, z = pt.scalars("x", "z")
+    _, y = MarginalSubgraph(1, "z", ())(z, z + 1)
+    dependent = x + pt.exp(y)
+    strategy = MarginalSubgraph(1, "x", ())
+    outer = OuterMarginalSubgraph(strategy)
+
+    # Intervening operations must not hide an unresolved inner marker.
+    node = outer.make_node(x, dependent)
+    assert unwrap_outer_marginal_subgraph.transform(None, node) is None
+
+    # If y is a boundary input, its producer belongs to a different subgraph.
+    node = outer.make_node(x, dependent, y)
+    target, dep = unwrap_outer_marginal_subgraph.transform(None, node)
+    assert target.owner is dep.owner
+    assert target.owner.op is strategy
+    assert target.owner.inputs == node.inputs
 
 
 @pytest.mark.parametrize("batched", (False, "left", "right"))

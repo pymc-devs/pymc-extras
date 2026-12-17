@@ -20,7 +20,7 @@ from pymc_extras.model.marginal.distributions.core import (
 from pymc_extras.model.marginal.rewrites import (
     DEFAULT_MINIMIZER_KWARGS,
     LaplaceMarginalSubgraph,
-    extract_marginal_subgraph,
+    build_marginal_rv,
     marginal_ir_rewrites_db,
 )
 
@@ -214,29 +214,16 @@ def laplace_marginalized_conditional(op, inputs, dep_rvs):
 def laplace_marginal(fgraph, node):
     op = node.op
 
-    # Q was appended as the last boundary input and is kept as a dummy input
-    # of the OpFromGraph (popped again by the logp implementation)
-    inputs, outputs = extract_marginal_subgraph(node)
-
-    # Q may coincide with another boundary input (e.g. Q=tau where tau is also a
-    # parameter of the marginalized RV). OpFromGraph requires distinct inputs, and
-    # the inner graph never uses Q, so stand in a dummy variable for it.
+    # Q can also be a parameter of the marginalized RV. Use a distinct dummy
+    # for its final slot in the OpFromGraph, which only the logp needs.
+    _, inputs = op.split_node_inputs(node)
     *rest_inputs, Q = inputs
-    ofg_inputs = [*rest_inputs, Q.type()]
-
-    typed_op = MarginalLaplaceRV(
-        inputs=ofg_inputs,
-        outputs=outputs,
-        marginalized_name=op.marginalized_name,
-        marginalized_dims=op.marginalized_dims,
-        n_dependent_rvs=op.n_dependent_rvs,
+    return build_marginal_rv(
+        node,
+        MarginalLaplaceRV,
+        ofg_inputs=[*rest_inputs, Q.type()],
         minimizer_kwargs=op.minimizer_kwargs,
     )
-
-    new_outputs = typed_op(*inputs)
-    if not isinstance(new_outputs, list):
-        new_outputs = list(new_outputs)
-    return new_outputs[: len(node.outputs)]
 
 
 marginal_ir_rewrites_db.register("laplace_marginal", laplace_marginal, "basic")

@@ -25,7 +25,6 @@ from pymc_extras.model.marginal.distributions.enumerable import (
 )
 from pymc_extras.model.marginal.rewrites import (
     MarginalSubgraph,
-    extract_marginal_subgraph,
     marginal_ir_rewrites_db,
 )
 
@@ -401,13 +400,11 @@ def discrete_markov_chain_marginalized_conditional(op, inputs, dep_rvs):
 
 @node_rewriter(tracks=[MarginalSubgraph])
 def discrete_markov_chain_marginal(fgraph, node):
-    inputs, outputs = extract_marginal_subgraph(node)
-    marginalized_rv = outputs[0]
-    marginalized_rv_op = marginalized_rv.owner.op
+    marginalized_rv_op = node.inputs[0].owner.op
     if not isinstance(marginalized_rv_op, DiscreteMarkovChain):
         return None
 
-    return build_enumerable_marginal_rv(node, inputs, outputs, MarginalDiscreteMarkovChainRV)
+    return build_enumerable_marginal_rv(node, MarginalDiscreteMarkovChainRV)
 
 
 marginal_ir_rewrites_db.register(
