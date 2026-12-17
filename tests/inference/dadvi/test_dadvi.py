@@ -1,5 +1,6 @@
 from unittest import mock
 
+import better_optimize
 import numpy as np
 import pymc as pm
 import pytest
@@ -75,9 +76,24 @@ def test_fit_dadvi_deprecated_gradient_backend():
             pytest.warns(FutureWarning, match="`gradient_backend` is deprecated"),
             mock.patch(f"{fit_dadvi.__module__}.scipy_optimize_funcs_from_loss", wraps=funcs) as f,
         ):
-            # At this seed trust-ncg returns a JAX array
-            fit_dadvi(gradient_backend="jax", random_seed=2, progressbar=False, n_draws=10)
+            fit_dadvi(gradient_backend="jax", progressbar=False, n_draws=10)
     assert isinstance(f.call_args.kwargs["compile_kwargs"]["mode"].linker, JAXLinker)
+
+
+def test_fit_dadvi_jax_array_result(monkeypatch):
+    # Under a JAX compile, trust-ncg returns its result as a JAX array at some seeds
+    jnp = pytest.importorskip("jax.numpy")
+
+    def minimize(*args, **kwargs):
+        result = better_optimize.minimize(*args, **kwargs)
+        result.x = jnp.asarray(result.x)
+        return result
+
+    monkeypatch.setattr(f"{fit_dadvi.__module__}.minimize", minimize)
+    with pm.Model():
+        pm.Normal("mu")
+        idata = fit_dadvi(backend="jax", progressbar=False, n_draws=10)
+    assert idata.posterior["mu"].shape == (1, 10)
 
 
 @pytest.mark.parametrize(

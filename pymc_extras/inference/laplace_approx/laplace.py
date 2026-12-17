@@ -36,9 +36,37 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.optimize import minimize
 from xarray import Dataset, DataTree
 
-from pymc_extras.inference.laplace_approx.find_map import _resolve_gradient_backend
-
 _log = logging.getLogger(__name__)
+
+
+def _resolve_gradient_backend(
+    gradient_backend: str | None, backend: str | None, compile_kwargs: dict | None
+) -> str | None:
+    """Warn about the deprecated ``gradient_backend``, mapping ``"jax"`` to ``backend="jax"``."""
+    if gradient_backend is None:
+        return backend
+    warnings.warn(
+        "`gradient_backend` is deprecated: derivatives are always taken by PyTensor. "
+        'To compile with JAX, pass `backend="jax"`.',
+        FutureWarning,
+        stacklevel=3,
+    )
+    # Old callers often paired "jax" with `compile_kwargs={"mode": "JAX"}`, which excludes `backend`
+    if gradient_backend == "jax" and backend is None and "mode" not in (compile_kwargs or {}):
+        return "jax"
+    return backend
+
+
+def _resolve_jitter_rvs(jitter_rvs: list | None, jitter: bool) -> bool:
+    """Warn about the deprecated ``jitter_rvs``, mapping a non-empty list to ``jitter=True``."""
+    if jitter_rvs is None:
+        return jitter
+    warnings.warn(
+        "`jitter_rvs` is deprecated, use `jitter=True`, which jitters all optimized variables.",
+        FutureWarning,
+        stacklevel=3,
+    )
+    return jitter or bool(jitter_rvs)
 
 
 def get_conditional_gaussian_approximation(
@@ -426,9 +454,7 @@ def fit_laplace(
             "The behavior can be recreated by unstacking draws into multiple chains after fitting"
         )
 
-    if jitter_rvs is not None:
-        warnings.warn("`jitter_rvs` is deprecated, use `jitter=True`.", FutureWarning, stacklevel=2)
-        jitter = jitter or bool(jitter_rvs)
+    jitter = _resolve_jitter_rvs(jitter_rvs, jitter)
     backend = _resolve_gradient_backend(gradient_backend, backend, compile_kwargs)
 
     optimizer_kwargs = {} if optimizer_kwargs is None else optimizer_kwargs
