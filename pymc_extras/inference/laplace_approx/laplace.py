@@ -36,6 +36,8 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.optimize import minimize
 from xarray import Dataset, DataTree
 
+from pymc_extras.inference.laplace_approx.find_map import _resolve_gradient_backend
+
 _log = logging.getLogger(__name__)
 
 
@@ -327,6 +329,7 @@ def fit_laplace(
     draws: int = 500,
     vectorize_draws: bool = True,
     optimizer_kwargs: dict | None = None,
+    backend: str | None = None,
     compile_kwargs: dict | None = None,
 ) -> DataTree:
     """
@@ -373,8 +376,7 @@ def fit_laplace(
         sometimes necessary for JAX, and can sometimes improve performance by allowing constant folding. Defaults to
         True.
     gradient_backend: str, optional
-        Deprecated and ignored: derivatives are always taken by PyTensor. Use
-        ``compile_kwargs={"mode": "JAX"}`` to compile with JAX.
+        Deprecated: derivatives are always taken by PyTensor. ``"jax"`` is treated as ``backend="jax"``.
     draws: int, default: 500
         The number of samples to draw from the approximated posterior.
     optimizer_kwargs
@@ -383,8 +385,11 @@ def fit_laplace(
         ``scipy.optimize.basinhopping`` will be used. See the documentation of these functions for details.
     vectorize_draws: bool, default True
         Whether to natively vectorize the random function or take one at a time in a python loop.
+    backend : str, optional
+        Computational backend of the optimizer, one of "numba", "c" or "jax", as in :func:`pymc.find_MAP`.
     compile_kwargs: dict, optional
-        Additional keyword arguments to pass to pytensor.function.
+        Additional keyword arguments to pass to pytensor.function. ``compile_kwargs["mode"]`` cannot be
+        combined with ``backend``.
 
     Returns
     -------
@@ -424,12 +429,7 @@ def fit_laplace(
     if jitter_rvs is not None:
         warnings.warn("`jitter_rvs` is deprecated, use `jitter=True`.", FutureWarning, stacklevel=2)
         jitter = jitter or bool(jitter_rvs)
-    if gradient_backend is not None:
-        warnings.warn(
-            "`gradient_backend` is deprecated and ignored; derivatives are always taken by PyTensor.",
-            FutureWarning,
-            stacklevel=2,
-        )
+    backend = _resolve_gradient_backend(gradient_backend, backend, compile_kwargs)
 
     optimizer_kwargs = {} if optimizer_kwargs is None else optimizer_kwargs
     model = pm.modelcontext(model) if model is None else model
@@ -447,6 +447,7 @@ def fit_laplace(
         random_seed=random_seed,
         jitter=jitter,
         progressbar=progressbar,
+        backend=backend,
         compile_kwargs=compile_kwargs,
         compute_hessian=True,
         return_inferencedata=True,
