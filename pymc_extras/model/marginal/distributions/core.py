@@ -43,6 +43,19 @@ class MarginalRV(OpFromGraph, MeasurableOp):
         self.n_dependent_rvs = n_dependent_rvs
         super().__init__(*args, **kwargs)
 
+    def __eq__(self, other):
+        # OpFromGraph compares inner graphs only. Two marginalized variables with the same
+        # structure would otherwise be merged into one Op and lose one of the names.
+        return (
+            super().__eq__(other)
+            and self.marginalized_name == other.marginalized_name
+            and self.marginalized_dims == other.marginalized_dims
+            and self.n_dependent_rvs == other.n_dependent_rvs
+        )
+
+    # If this is excluded, __hash__ becomes None
+    __hash__ = OpFromGraph.__hash__
+
 
 @_support_point.register(MarginalRV)
 def _support_point_marginal_rv(op, rv, *inputs):
