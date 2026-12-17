@@ -12,7 +12,6 @@ import scipy.stats
 import xarray as xr
 
 from preliz.distributions import distributions as preliz_distributions
-from pydantic import ValidationError
 from pymc.model_graph import fast_eval
 from xarray import DataArray
 
@@ -719,7 +718,7 @@ def test_cant_reset_distribution() -> None:
 
 
 def test_nonstring_distribution() -> None:
-    with pytest.raises(ValidationError, match=r".*Input should be a valid string.*"):
+    with pytest.raises(TypeError, match=r".*Input should be a valid string.*"):
         Prior(pm.Normal)
 
 
@@ -730,7 +729,7 @@ def test_change_the_transform() -> None:
 
 
 def test_nonstring_transform() -> None:
-    with pytest.raises(ValidationError, match=r".*Input should be a valid string.*"):
+    with pytest.raises(TypeError, match=r".*Input should be a valid string.*"):
         Prior("Normal", transform=pm.math.log)
 
 
@@ -1588,3 +1587,64 @@ class TestXDist:
         ip = m.initial_point()
         with pytensor.config.change_flags(mode="FAST_COMPILE"):
             assert m.compile_logp()(ip) == ref_m.compile_logp()(ip)
+
+
+class TestPydanticIntegration:
+    """Prior works as a field type in pydantic models without importing pydantic."""
+
+    def test_prior_as_pydantic_field(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel
+
+        class MyParameters(BaseModel):
+            beta: Prior
+            gamma: Prior
+
+        model = MyParameters(beta=Prior("Normal"), gamma=Prior("Normal"))
+        assert isinstance(model.beta, Prior)
+        assert isinstance(model.gamma, Prior)
+
+    def test_prior_as_pydantic_field_rejects_non_prior(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel, ValidationError
+
+        class MyParameters(BaseModel):
+            beta: Prior
+
+        with pytest.raises(ValidationError, match=r".*Input should be an instance of Prior.*"):
+            MyParameters.model_validate({"beta": {"dist": "Normal"}})
+
+    def test_prior_json_schema(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel
+
+        class MyParameters(BaseModel):
+            beta: Prior
+
+        schema = MyParameters.model_json_schema()
+        assert schema["properties"]["beta"]["type"] == "object"
+
+
+class TestCensoredTypes:
+    def test_censored_rejects_non_prior_distribution(self) -> None:
+        with pytest.raises(TypeError, match="Expected a Prior instance for 'distribution'"):
+            Censored("Normal", lower=0)
+
+    def test_censored_rejects_bad_lower_type(self) -> None:
+        with pytest.raises(TypeError, match="Expected a float or TensorVariable for 'lower'"):
+            Censored(Prior("Normal"), lower="zero")
+
+    @pytest.mark.parametrize(
+        ("lower", "expected"),
+        ((0, 0.0), (np.float32(0), 0.0), (True, 1.0)),
+        ids=["int", "np-float32", "bool"],
+    )
+    def test_censored_coerces_numeric_bounds_to_float(self, lower, expected) -> None:
+        """Numeric bounds are coerced to float, as pydantic did before."""
+        censored = Censored(Prior("Normal"), lower=lower)
+
+        assert censored.lower == expected
+        assert type(censored.lower) is float
