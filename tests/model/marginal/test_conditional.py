@@ -206,6 +206,44 @@ def test_recover_nested_subset():
     np.testing.assert_allclose(scipy.special.logsumexp(actual_idx), 0.0, atol=1e-14)
 
 
+def test_conditional_subset_of_three_level_chain():
+    # Regression test for #862: re-marginalizing a chain-rule variable left
+    # without dependents (subsub) used to keep it as a free RV
+    p_idx = 0.3
+    p_sub = np.array([0.2, 0.8])  # [idx]
+    p_subsub = np.array([0.9, 0.4])  # [sub]
+    y_val = 1.5
+
+    with pm.Model() as m:
+        idx = pm.Bernoulli("idx", p_idx)
+        sub = pm.Bernoulli("sub", pt.as_tensor(p_sub)[idx])
+        subsub = pm.Bernoulli("subsub", pt.as_tensor(p_subsub)[sub])
+        pm.Normal("y", idx + sub + subsub, observed=y_val)
+
+    marg = marginalize(m, ["idx", "sub", "subsub"])
+    cond = conditional(marg, "sub")
+    assert [rv.name for rv in cond.free_RVs] == ["sub"]
+
+    # log p(y, sub), with idx and subsub integrated out
+    def bern_logp(p, k):
+        return np.log(p if k else 1 - p)
+
+    expected = [
+        logsumexp(
+            [
+                bern_logp(p_idx, i)
+                + bern_logp(p_sub[i], s)
+                + bern_logp(p_subsub[s], ss)
+                + scipy.stats.norm.logpdf(y_val, i + s + ss)
+                for i, ss in itertools.product((0, 1), (0, 1))
+            ]
+        )
+        for s in (0, 1)
+    ]
+    logp_fn = cond.compile_logp()
+    np.testing.assert_allclose([logp_fn({"sub": s}) for s in (0, 1)], expected)
+
+
 def test_recover_independent_variables():
     """Test recovering multiple independent marginalized variables."""
     with pm.Model() as m:

@@ -210,8 +210,6 @@ def marginalize_fgraph(
         all_rvs = [node.out for node in fg.toposort() if isinstance(node.op, ModelValuedVar)]
 
         dependent_rvs = find_conditional_dependent_rvs(rv_to_marginalize, all_rvs)
-        if not dependent_rvs:
-            continue
 
         # Issue warning for IntervalTransform on dependent RVs
         for dependent_rv in dependent_rvs:
@@ -241,6 +239,19 @@ def marginalize_fgraph(
                         f"Cannot marginalize {rv_to_marginalize} due to dependent "
                         f"Potential {node.outputs[0]}"
                     )
+
+        if not dependent_rvs:
+            # A (normalized) variable without dependents integrates to one,
+            # contributing nothing to the marginal logp: just remove it.
+            # TODO: Keep it around as a named (non free/data) variable, so that
+            #  unmarginalize/conditional can recover it, once PyMC supports it.
+            fg.remove_output(fg.outputs.index(rv_to_marginalize))
+            if fg.clients.get(rv_to_marginalize):
+                raise NotImplementedError(
+                    f"Cannot marginalize {rv_to_marginalize}, which has no dependent "
+                    "random variables but is used elsewhere in the model"
+                )
+            continue
 
         marginalized_rv_input_rvs = find_conditional_input_rvs([rv_to_marginalize], all_rvs)
         other_direct_rv_ancestors = [

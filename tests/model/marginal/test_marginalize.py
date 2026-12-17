@@ -582,6 +582,26 @@ def test_not_supported_marginalized_deterministic_and_potential():
         marginalize(m, [x])
 
 
+def test_marginalize_rv_without_dependents():
+    # Regression test for #862: variables without dependents were silently skipped
+    with Model() as m:
+        x = pm.Bernoulli("x", 0.5)
+
+    marginal_m = marginalize(m, "x")
+    assert marginal_m.free_RVs == []
+    assert marginal_m.compile_logp()({}) == 0.0
+
+    # A dependent Deterministic or Potential still blocks marginalization
+    with Model() as m:
+        x = pm.Bernoulli("x", 0.5)
+        pm.Deterministic("det", x + 1)
+
+    with pytest.raises(
+        NotImplementedError, match="Cannot marginalize x due to dependent Deterministic det"
+    ):
+        marginalize(m, "x")
+
+
 @pytest.mark.parametrize(
     "transform, expected_warning",
     (
