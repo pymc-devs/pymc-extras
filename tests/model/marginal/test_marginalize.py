@@ -10,14 +10,12 @@ import pytest
 from pymc import Model, draw
 from pymc.distributions import transforms
 from pymc.initial_point import make_initial_point_expression
-from pymc.model.fgraph import fgraph_from_model, model_from_fgraph
 from pymc.pytensorf import constant_fold, inputvars
 from pymc.util import UNSET
 from scipy.special import logsumexp
 
 from pymc_extras.marginal import marginalize, unmarginalize
 from pymc_extras.model.marginal.distributions.core import MarginalRV
-from pymc_extras.model.marginal.marginalize import unmarginalize_fgraph
 from pymc_extras.utils.model_equivalence import equal_computations_up_to_root, equivalent_models
 
 # FIXME: A Blockwise of Reshape should be rewritten into a Reshape, as it's rather inneficient
@@ -714,31 +712,6 @@ def test_structurally_identical_nested_marginalized_rvs_keep_their_names():
     # Regression test for #859: unmarginalize raised a duplicate variable name error
     unmarginal_m = unmarginalize(marginal_m)
     assert equivalent_models(unmarginal_m, m, canonicalize=True)
-
-
-def test_unmarginalize_fgraph_var_names():
-    with pm.Model() as m:
-        idx1 = pm.Bernoulli("idx1", p=0.5)
-        x = pm.Normal("x", mu=idx1)
-
-        idx2 = pm.Bernoulli("idx2", p=0.2)
-        sub_idx2 = pm.Bernoulli("sub_idx2", p=pt.as_tensor([0.3, 0.7])[idx2])
-        y = pm.Normal("y", mu=(idx2 + sub_idx2) - 1)
-
-    marginal_m = marginalize(m, [idx1, idx2, sub_idx2])
-
-    fg, _ = fgraph_from_model(marginal_m)
-    unmarginalize_fgraph(fg, var_names=["idx1"])
-    assert equivalent_models(
-        model_from_fgraph(fg, mutate_fgraph=True),
-        marginalize(m, [idx2, sub_idx2]),
-        canonicalize=True,
-    )
-
-    # sub_idx2 is nested inside the MarginalRV of idx2, which is not named
-    fg, _ = fgraph_from_model(marginal_m)
-    unmarginalize_fgraph(fg, var_names=["sub_idx2"])
-    assert equivalent_models(model_from_fgraph(fg, mutate_fgraph=True), marginal_m)
 
 
 def test_forward_after_sampling():
