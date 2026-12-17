@@ -54,14 +54,6 @@ from pymc_extras.model.marginal.rewrites import (
 ModelRVs = TensorVariable | Sequence[TensorVariable] | str | Sequence[str]
 
 
-def _walk_marginal_ops(fgraph):
-    """Yield every MarginalRV op in a (model or inner) fgraph, outermost first."""
-    for node in fgraph.toposort():
-        if isinstance(node.op, MarginalRV):
-            yield node.op
-            yield from _walk_marginal_ops(node.op.fgraph)
-
-
 def _resolve_marginalized_names(var_names, marginalized_rv_names, arg_name: str) -> list[str]:
     """Resolve a user selection of marginalized variables to an ordered list of names.
 
@@ -431,7 +423,12 @@ def unmarginalize(model: Model, rvs_to_unmarginalize: str | Sequence[str] | None
         unmarginalize_fgraph(fg)
         return model_from_fgraph(fg, mutate_fgraph=True)
 
-    marginalized_rv_names = [op.marginalized_name for op in _walk_marginal_ops(fg)]
+    marginalized_rv_names = [
+        name
+        for node in fg.toposort()
+        if isinstance(node.op, MarginalRV)
+        for name in node.op.enclosed_marginalized_names
+    ]
     rvs_to_unmarginalize = _resolve_marginalized_names(
         rvs_to_unmarginalize, marginalized_rv_names, "rvs_to_unmarginalize"
     )
