@@ -16,12 +16,14 @@ from pymc.util import RandomSeed
 from pytensor.tensor.variable import TensorVariable
 from xarray import DataTree
 
-from pymc_extras.inference.laplace_approx.find_map import _resolve_gradient_backend
 from pymc_extras.inference.laplace_approx.idata import (
     add_data_to_inference_data,
     add_optimizer_result_to_inference_data,
 )
-from pymc_extras.inference.laplace_approx.laplace import draws_from_laplace_approx
+from pymc_extras.inference.laplace_approx.laplace import (
+    _resolve_gradient_backend,
+    draws_from_laplace_approx,
+)
 
 
 def fit_dadvi(

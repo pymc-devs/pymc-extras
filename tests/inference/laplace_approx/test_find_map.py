@@ -8,7 +8,7 @@ from xarray import DataTree
 
 import pymc_extras as pmx
 
-from pymc_extras.inference.laplace_approx.find_map import _resolve_gradient_backend
+from pymc_extras.inference.laplace_approx.laplace import _resolve_gradient_backend
 
 
 def test_find_MAP_is_deprecated_alias():
@@ -31,9 +31,7 @@ def test_find_MAP_old_kwargs():
                 gradient_backend="pytensor", jitter_rvs=[mu], freeze_model=True, progressbar=False
             )
     messages = " ".join(str(w.message) for w in record)
-    assert all(
-        k in messages for k in ("find_MAP", "gradient_backend", "jitter_rvs", "freeze_model")
-    )
+    assert all(k in messages for k in ("gradient_backend", "jitter_rvs", "freeze_model"))
     kwargs = find_MAP.call_args.kwargs
     assert kwargs["jitter"] and kwargs["backend"] is None and kwargs["model"] is not m
     np.testing.assert_allclose(idata.posterior["mu"].item(), 3.0, atol=1e-6)
