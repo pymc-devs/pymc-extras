@@ -19,6 +19,7 @@ from pytensor.graph import (
     FunctionGraph,
     Variable,
     graph_inputs,
+    node_rewriter,
 )
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
@@ -51,14 +52,6 @@ from pymc_extras.model.marginal.rewrites import (
 )
 
 ModelRVs = TensorVariable | Sequence[TensorVariable] | str | Sequence[str]
-
-
-def _walk_marginal_ops(fgraph):
-    """Yield every MarginalRV op in a (model or inner) fgraph, outermost first."""
-    for node in fgraph.toposort():
-        if isinstance(node.op, MarginalRV):
-            yield node.op
-            yield from _walk_marginal_ops(node.op.fgraph)
 
 
 def _resolve_marginalized_names(var_names, marginalized_rv_names, arg_name: str) -> list[str]:
@@ -375,15 +368,35 @@ def marginalize(
     return model_from_fgraph(fg, mutate_fgraph=True)
 
 
-def unmarginalize_fgraph(fg: FunctionGraph) -> None:
-    """Unmarginalize all MarginalRVs of a model fgraph, in place.
+def unmarginalize_fgraph(fg: FunctionGraph, var_names: Sequence[str] | None = None) -> None:
+    """Unmarginalize MarginalRVs of a model fgraph, in place.
 
     Each MarginalRV's generative inner graph is inlined (recursively — inlining
     exposes nested MarginalRVs, which are then inlined too) and its
     marginalized variable is restored as a model free RV, with the dependents
     rewired to the raw draws.
+
+    Parameters
+    ----------
+    fg : FunctionGraph
+        Model fgraph to unmarginalize.
+    var_names : sequence of str, optional
+        Names of the marginalized variables to restore. A nested variable is
+        only reached if every MarginalRV containing it is named too. If None,
+        all MarginalRVs are unmarginalized.
     """
-    in2out(local_unmarginalize, ignore_newtrees=False).apply(fg)
+    if var_names is None:
+        rewrite = local_unmarginalize
+    else:
+        selected_names = frozenset(var_names)
+
+        @node_rewriter(tracks=[MarginalRV])
+        def rewrite(fgraph, node):
+            if node.op.marginalized_name not in selected_names:
+                return None
+            return local_unmarginalize.transform(fgraph, node)
+
+    in2out(rewrite, ignore_newtrees=False).apply(fg)
 
 
 def unmarginalize(model: Model, rvs_to_unmarginalize: str | Sequence[str] | None = None) -> Model:
@@ -410,7 +423,12 @@ def unmarginalize(model: Model, rvs_to_unmarginalize: str | Sequence[str] | None
         unmarginalize_fgraph(fg)
         return model_from_fgraph(fg, mutate_fgraph=True)
 
-    marginalized_rv_names = [op.marginalized_name for op in _walk_marginal_ops(fg)]
+    marginalized_rv_names = [
+        name
+        for node in fg.toposort()
+        if isinstance(node.op, MarginalRV)
+        for name in node.op.enclosed_marginalized_names
+    ]
     rvs_to_unmarginalize = _resolve_marginalized_names(
         rvs_to_unmarginalize, marginalized_rv_names, "rvs_to_unmarginalize"
     )

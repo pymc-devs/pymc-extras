@@ -319,6 +319,92 @@ def test_nested_chain_rule_factorization():
         np.testing.assert_allclose(factor, ref_factor)
 
 
+def test_nested_chain_rule_factorization_independent_groups():
+    """Two nested groups that share only a hyperparameter each factor by the chain rule.
+
+    P(idx1, sub_idx1, idx2, sub_idx2 | y1, y2) =
+        P(idx1 | y1) * P(sub_idx1 | idx1, y1) * P(idx2 | y2) * P(sub_idx2 | idx2, y2),
+    with each factor checked against exact enumeration of the original model.
+    """
+    with pm.Model() as m:
+        sigma = pm.HalfNormal("sigma")
+
+        idx1 = pm.Bernoulli("idx1", p=0.6)
+        sub_idx1 = pm.Bernoulli("sub_idx1", p=pt.as_tensor([0.3, 0.7])[idx1])
+        pm.Normal("y1", mu=idx1 + 2.0 * sub_idx1, sigma=sigma)
+
+        idx2 = pm.Categorical("idx2", p=[0.1, 0.3, 0.6])
+        sub_idx2 = pm.Bernoulli("sub_idx2", p=pt.as_tensor([0.2, 0.8, 0.5])[idx2])
+        pm.Normal("y2", mu=idx2 - 3.0 * sub_idx2, sigma=sigma)
+
+    names = ["idx1", "sub_idx1", "idx2", "sub_idx2"]
+    point = {"sigma_log__": 0.2, "y1": 0.7, "y2": -1.1}
+    ref_fn = m.compile_logp()
+    joint_lp = np.reshape(
+        [
+            ref_fn({**dict(zip(names, values)), **point})
+            for values in itertools.product(range(2), range(2), range(3), range(2))
+        ],
+        (2, 2, 3, 2),
+    )
+
+    cond_all = conditional(marginalize(m, names))
+    assert set(rv.name for rv in cond_all.free_RVs) == {"sigma", "y1", "y2", *names}
+
+    test_point = {"idx1": 1, "sub_idx1": 0, "idx2": 2, "sub_idx2": 1, **point}
+    ref_factors = {
+        "idx1": logsumexp(joint_lp[1]) - logsumexp(joint_lp),
+        "sub_idx1": logsumexp(joint_lp[1, 0]) - logsumexp(joint_lp[1]),
+        "idx2": logsumexp(joint_lp[:, :, 2]) - logsumexp(joint_lp),
+        "sub_idx2": logsumexp(joint_lp[:, :, 2, 1]) - logsumexp(joint_lp[:, :, 2]),
+    }
+    for name, ref_factor in ref_factors.items():
+        factor = cond_all.compile_logp(vars=[cond_all[name]])(test_point)
+        np.testing.assert_allclose(factor, ref_factor)
+
+
+def test_nested_chain_rule_factorization_dependent_groups():
+    """A nested group whose parameters depend on another group's dependent factors by the chain rule.
+
+    P(idx1, sub_idx1, idx2, sub_idx2 | x, y) =
+        P(idx1 | x) * P(sub_idx1 | idx1, x) * P(idx2 | x, y) * P(sub_idx2 | idx2, x, y),
+    with each factor checked against exact enumeration of the original model.
+    """
+    with pm.Model() as m:
+        idx1 = pm.Bernoulli("idx1", p=0.6)
+        sub_idx1 = pm.Bernoulli("sub_idx1", p=pt.as_tensor([0.3, 0.7])[idx1])
+        x = pm.Normal("x", mu=idx1 + 2.0 * sub_idx1, sigma=1.0)
+
+        idx2 = pm.Bernoulli("idx2", p=pm.math.sigmoid(x))
+        sub_idx2 = pm.Bernoulli("sub_idx2", p=pt.as_tensor([0.2, 0.9])[idx2])
+        pm.Normal("y", mu=idx2 - 3.0 * sub_idx2, sigma=1.0)
+
+    names = ["idx1", "sub_idx1", "idx2", "sub_idx2"]
+    point = {"x": 0.7, "y": -1.1}
+    ref_fn = m.compile_logp()
+    joint_lp = np.reshape(
+        [
+            ref_fn({**dict(zip(names, values)), **point})
+            for values in itertools.product(range(2), repeat=4)
+        ],
+        (2, 2, 2, 2),
+    )
+
+    cond_all = conditional(marginalize(m, names))
+    assert set(rv.name for rv in cond_all.free_RVs) == {"x", "y", *names}
+
+    test_point = {"idx1": 1, "sub_idx1": 0, "idx2": 0, "sub_idx2": 1, **point}
+    ref_factors = {
+        "idx1": logsumexp(joint_lp[1]) - logsumexp(joint_lp),
+        "sub_idx1": logsumexp(joint_lp[1, 0]) - logsumexp(joint_lp[1]),
+        "idx2": logsumexp(joint_lp[:, :, 0]) - logsumexp(joint_lp),
+        "sub_idx2": logsumexp(joint_lp[:, :, 0, 1]) - logsumexp(joint_lp[:, :, 0]),
+    }
+    for name, ref_factor in ref_factors.items():
+        factor = cond_all.compile_logp(vars=[cond_all[name]])(test_point)
+        np.testing.assert_allclose(factor, ref_factor)
+
+
 @pytest.mark.parametrize("explicit_model", (True, False))
 def test_recover_basic(explicit_model):
     with pm.Model() as m:
