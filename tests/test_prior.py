@@ -473,7 +473,7 @@ def test_backwards_compat() -> None:
     }
 
 
-def test_sample_prior() -> None:
+def test_sample() -> None:
     var = Prior(
         "Normal",
         mu=Prior("Normal"),
@@ -483,17 +483,28 @@ def test_sample_prior() -> None:
     )
 
     coords = {"channel": ["A", "B", "C"]}
-    prior = var.sample_prior(coords=coords, draws=25)
+    prior = var.sample(coords=coords, draws=25)
 
     assert isinstance(prior, xr.Dataset)
     assert prior.sizes == {"chain": 1, "draw": 25, "channel": 3}
 
 
-def test_sample_prior_missing_coords() -> None:
+def test_sample_prior_deprecated_alias() -> None:
+    var = Prior("Normal", dims="channel")
+    coords = {"channel": ["A", "B", "C"]}
+
+    with pytest.warns(DeprecationWarning, match="use `sample` instead"):
+        prior = var.sample_prior(coords=coords, draws=25)
+
+    assert isinstance(prior, xr.Dataset)
+    assert prior.sizes == {"chain": 1, "draw": 25, "channel": 3}
+
+
+def test_sample_missing_coords() -> None:
     dist = Prior("Normal", dims="channel")
 
     with pytest.raises(KeyError, match="Coords"):
-        dist.sample_prior()
+        dist.sample()
 
 
 def test_to_graph() -> None:
@@ -675,7 +686,7 @@ def test_custom_transform() -> None:
     register_tensor_transform(new_transform_name, lambda x: x**2)
 
     dist = Prior("Normal", transform=new_transform_name)
-    prior = dist.sample_prior(draws=10)
+    prior = dist.sample(draws=10)
     df_prior = prior.to_dataframe()
 
     np.testing.assert_array_equal(
@@ -689,7 +700,7 @@ def test_custom_transform_comes_first() -> None:
     register_tensor_transform("square", lambda x: 2 * x)
 
     dist = Prior("Normal", transform="square")
-    prior = dist.sample_prior(draws=10)
+    prior = dist.sample(draws=10)
     df_prior = prior.to_dataframe()
 
     np.testing.assert_array_equal(
@@ -721,7 +732,7 @@ def test_zsn_non_centered() -> None:
 
 
 class TestCustomClass:
-    def test_sample_prior_arbitrary_no_name(self) -> None:
+    def test_sample_arbitrary_no_name(self) -> None:
         class ArbitraryWithoutName:
             def __init__(self, dims: str | tuple[str, ...]) -> None:
                 self.dims = dims
@@ -779,7 +790,7 @@ class TestCustomClass:
         var_mu = model["var_mu"]
         assert fast_eval(var_mu).shape == (len(coords["channel"]),)
 
-    def test_arbitrary_class_sample_prior(self) -> None:
+    def test_arbitrary_class_sample(self) -> None:
         class Arbitrary:
             def __init__(self, dims: str | tuple[str, ...]) -> None:
                 self.dims = dims
@@ -926,7 +937,7 @@ class TestScaled:
         assert "scaled_var_unscaled_mu" in model
         assert "scaled_var_unscaled_sigma" in model
 
-    def test_scaled_sample_prior(self) -> None:
+    def test_scaled_sample(self) -> None:
         """Test that sample_prior works with the Scaled class."""
         normal = Prior("Normal", dims="channel")
         scaled = Scaled(normal, factor=2.0)
@@ -997,14 +1008,27 @@ class TestCensored:
         for var_name, dim in zip(var_names, dims, strict=False):
             assert fast_eval(model[var_name]).shape == dim
 
-    def test_censored_sample_prior(
+    def test_censored_sample(
         self,
     ) -> None:
         normal = Prior("Normal", dims="channel")
         censored_normal = Censored(normal, lower=0)
 
         coords = {"channel": ["A", "B", "C"]}
-        prior = censored_normal.sample_prior(coords=coords, draws=25)
+        prior = censored_normal.sample(coords=coords, draws=25)
+
+        assert isinstance(prior, xr.Dataset)
+        assert prior.sizes == {"chain": 1, "draw": 25, "channel": 3}
+
+    def test_censored_sample_prior_deprecated_alias(
+        self,
+    ) -> None:
+        normal = Prior("Normal", dims="channel")
+        censored_normal = Censored(normal, lower=0)
+
+        coords = {"channel": ["A", "B", "C"]}
+        with pytest.warns(DeprecationWarning, match="use `sample` instead"):
+            prior = censored_normal.sample_prior(coords=coords, draws=25)
 
         assert isinstance(prior, xr.Dataset)
         assert prior.sizes == {"chain": 1, "draw": 25, "channel": 3}
@@ -1211,7 +1235,7 @@ class TestCensored:
         censored_with_mu = Censored(Prior("Normal", mu=mu, dims=dims), lower=0)
         censored_without_mu = Censored(Prior("Normal", dims=dims), lower=0)
 
-        res = censored_with_mu.sample_prior(draws=7, coords=coords, xdist=True)
+        res = censored_with_mu.sample(draws=7, coords=coords, xdist=True)
         assert res.sizes == {"chain": 1, "draw": 7, "batch": 2, "city": 3}
         assert (res.variable >= 0).all()
 
@@ -1293,7 +1317,7 @@ class TestXDist:
             transform=transform,
         )
 
-        res = prior.sample_prior(draws=7, coords=coords, xdist=True)
+        res = prior.sample(draws=7, coords=coords, xdist=True)
         assert res.sizes == {"chain": 1, "draw": 7, "city": 3, "batch": 5, "country": 2}
 
         with pm.Model(coords=coords) as prior_m:
