@@ -326,3 +326,113 @@ def test_laplace_scalar_basinhopping(optimizer_method):
     np.testing.assert_allclose(
         idata_laplace.posterior.p.mean(dim=["chain", "draw"]), data.mean(), atol=0.1
     )
+
+
+@pytest.mark.parametrize("method", ["psis", "psir"])
+def test_fit_laplace_importance_sampling_skewed(method):
+    rng = np.random.default_rng(42)
+    y = rng.normal(0.0, 1.0, size=5)
+    alpha_post = 2.0 + len(y) / 2.0
+    beta_post = 1.0 + 0.5 * np.sum(y**2)
+    exact_mean = alpha_post / beta_post
+    exact_sd = np.sqrt(alpha_post) / beta_post
+
+    with pm.Model() as m:
+        tau = pm.Gamma("tau", alpha=2.0, beta=1.0)
+        pm.Normal("y", mu=0.0, tau=tau, observed=y)
+
+        idata_plain = fit_laplace(
+            draws=1500,
+            random_seed=7,
+            progressbar=False,
+            compile_kwargs={"mode": "FAST_COMPILE"},
+        )
+        idata_is = fit_laplace(
+            draws=1500,
+            random_seed=7,
+            progressbar=False,
+            importance_sampling=method,
+            compile_kwargs={"mode": "FAST_COMPILE"},
+        )
+
+    assert idata_is.posterior["tau"].shape == (1, 1500)
+    assert idata_is.unconstrained_posterior["tau_log__"].shape == (1, 1500)
+    assert idata_is.fit["importance_sampling_method"].item() == method
+    assert np.isfinite(idata_is.fit["pareto_k"].item())
+    assert (
+        1.0 < idata_is.fit["importance_sampling_ess"].item() <= (6000 if method == "psis" else 1500)
+    )
+
+    plain_err = abs(float(idata_plain.posterior["tau"].mean()) - exact_mean) / exact_sd
+    is_err = abs(float(idata_is.posterior["tau"].mean()) - exact_mean) / exact_sd
+    assert is_err < plain_err
+    assert is_err < 0.1
+
+
+def test_fit_laplace_importance_sampling_non_vectorized_single_rv():
+    with pm.Model():
+        pm.Beta("p", alpha=2.0, beta=5.0)
+        idata = fit_laplace(
+            draws=50,
+            random_seed=1,
+            progressbar=False,
+            importance_sampling="PSIR",
+            vectorize_draws=False,
+            include_transformed=False,
+            compile_kwargs={"mode": "FAST_COMPILE"},
+        )
+
+    assert idata.posterior["p"].shape == (1, 50)
+    assert not hasattr(idata, "unconstrained_posterior")
+    assert idata.fit["importance_sampling_method"].item() == "psir"
+
+
+def test_fit_laplace_importance_sampling_validation():
+    with pm.Model():
+        pm.Normal("x")
+        with pytest.raises(ValueError, match="Invalid importance_sampling"):
+            fit_laplace(importance_sampling="invalid", progressbar=False)
+        with pytest.raises(ValueError, match="proposal_df"):
+            fit_laplace(importance_sampling="psir", proposal_df=0, progressbar=False)
+        with pytest.raises(ValueError, match="proposal_draws"):
+            fit_laplace(importance_sampling="psis", proposal_draws=0, progressbar=False)
+
+
+def test_fit_laplace_importance_sampling_warns_high_pareto_k():
+    # Heavy-tailed Student-t(df=2) target vs near-Gaussian t(df=100) proposal at wrong center/scale
+    from pymc_extras.inference.laplace_approx.laplace import _importance_sampled_laplace_draws
+
+    with pm.Model() as m:
+        pm.StudentT("x", nu=2.0, mu=0.0, sigma=1.0)
+
+    with pytest.warns(UserWarning, match=r"Pareto k = .* exceeds 0\.7"):
+        _, _, is_res = _importance_sampled_laplace_draws(
+            mean=np.array([3.0]),
+            covariance=np.array([[0.25]]),
+            draws=200,
+            model=m,
+            method="psir",
+            proposal_df=100.0,
+            proposal_draws=400,
+            random_seed=42,
+            compile_kwargs={"mode": "FAST_COMPILE"},
+        )
+    assert is_res.pareto_k > 0.7
+
+
+def test_fit_laplace_importance_sampling_non_pd_cov_raises():
+    from pymc_extras.inference.laplace_approx.laplace import _importance_sampled_laplace_draws
+
+    with pm.Model() as m:
+        pm.Normal("x")
+
+    with pytest.raises(ValueError, match="not positive definite"):
+        _importance_sampled_laplace_draws(
+            mean=np.array([0.0]),
+            covariance=np.array([[-1.0]]),
+            draws=10,
+            model=m,
+            method="psir",
+            proposal_df=5.0,
+            proposal_draws=10,
+        )

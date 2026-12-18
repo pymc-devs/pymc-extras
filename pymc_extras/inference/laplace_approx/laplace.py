@@ -14,6 +14,7 @@
 
 
 import logging
+import warnings
 
 from collections.abc import Callable
 from typing import Literal
@@ -35,8 +36,13 @@ from pymc.util import get_untransformed_name, is_transformed_name
 from pytensor.graph import vectorize_graph
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.optimize import minimize
+from scipy.special import gammaln
 from xarray import Dataset, DataTree
 
+from pymc_extras.inference.importance_sampling import ImportanceSamplingResult
+from pymc_extras.inference.importance_sampling import (
+    importance_sampling as _run_importance_sampling,
+)
 from pymc_extras.inference.laplace_approx.find_map import (
     _compute_inverse_hessian,
     _make_initial_point,
@@ -46,6 +52,9 @@ from pymc_extras.inference.laplace_approx.scipy_interface import (
     GradientBackend,
     scipy_optimize_funcs_from_loss,
 )
+
+VALID_LAPLACE_IMPORTANCE_SAMPLING = {"psis", "psir", None}
+PARETO_K_WARNING_THRESHOLD = 0.7
 
 _log = logging.getLogger(__name__)
 
@@ -153,6 +162,255 @@ def unpack_last_axis(packed_input, packed_shapes):
 
     keep_axes = tuple(range(packed_input.ndim))[:-1]
     return pt.unpack(packed_input, keep_axes=keep_axes, packed_shapes=packed_shapes)
+
+
+def _outputs_to_posterior_datasets(
+    model: Model,
+    var_names: list[str],
+    output_buffers: list[np.ndarray],
+    return_unconstrained: bool,
+) -> tuple[Dataset, Dataset | None]:
+    """Convert evaluated model output buffers to posterior and optional unconstrained datasets."""
+    model_coords, model_dims = coords_and_dims_for_inferencedata(model)
+    posterior = {
+        var_name: out_buffer[None]
+        for var_name, out_buffer in zip(var_names, output_buffers, strict=not return_unconstrained)
+    }
+    posterior_dataset = dict_to_dataset(
+        posterior, coords=model_coords, dims=model_dims, inference_library=pm
+    )
+    unconstrained_posterior_dataset = None
+
+    if return_unconstrained:
+        unconstrained_posterior = {
+            var.name: out_buffer[None]
+            for var, out_buffer in zip(
+                model.value_vars, output_buffers[len(posterior) :], strict=True
+            )
+        }
+        # Attempt to map constrained dims to unconstrained dims
+        for var_name, var_draws in unconstrained_posterior.items():
+            if not is_transformed_name(var_name):
+                # constrained == unconstrained, dims already shared
+                continue
+            constrained_dims = model_dims.get(get_untransformed_name(var_name))
+            if constrained_dims is None or (len(constrained_dims) != (var_draws.ndim - 2)):
+                continue
+            # Reuse dims from constrained variable if they match in length with unconstrained draws
+            inferred_dims = []
+            for i, (constrained_dim, unconstrained_dim_length) in enumerate(
+                zip(constrained_dims, var_draws.shape[2:], strict=True)
+            ):
+                if model_coords.get(constrained_dim) is not None and (
+                    len(model_coords[constrained_dim]) == unconstrained_dim_length
+                ):
+                    # Assume coordinates map. This could be fooled, by e.g., having a transform that reverses values
+                    inferred_dims.append(constrained_dim)
+                else:
+                    # Size mismatch (e.g., Simplex), make no assumption about mapping
+                    inferred_dims.append(f"{var_name}_dim_{i}")
+            model_dims[var_name] = inferred_dims
+
+        unconstrained_posterior_dataset = dict_to_dataset(
+            unconstrained_posterior,
+            coords=model_coords,
+            dims=model_dims,
+            inference_library=pm,
+        )
+
+    return posterior_dataset, unconstrained_posterior_dataset
+
+
+def _sample_mvt_proposal(
+    mean: np.ndarray,
+    covariance: np.ndarray,
+    num_draws: int,
+    df: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw multivariate Student-t proposal samples and evaluate their log density ``logQ``."""
+    if df <= 0:
+        raise ValueError(f"`proposal_df` must be positive, got {df}")
+    if not (np.all(np.isfinite(mean)) and np.all(np.isfinite(covariance))):
+        raise ValueError(
+            "Laplace mean or covariance contains non-finite values; cannot build Student-t proposal."
+        )
+
+    cov_sym = 0.5 * (covariance + covariance.T)
+    try:
+        chol = np.linalg.cholesky(cov_sym)
+    except np.linalg.LinAlgError as err:
+        raise ValueError(
+            "Laplace covariance matrix is not positive definite; cannot draw Student-t importance "
+            "sampling proposals."
+        ) from err
+
+    n = mean.shape[0]
+    z = rng.standard_normal(size=(num_draws, n))
+    chi2_scaled = rng.chisquare(df, size=num_draws) / df
+    w = z / np.sqrt(chi2_scaled)[:, None]
+    samples = mean[None, :] + w @ chol.T
+
+    # Compute exact multivariate Student-t log-density using whitened norm ||w||^2 = quadform
+    log_det = 2.0 * float(np.sum(np.log(np.diag(chol))))
+    log_norm = (
+        gammaln(0.5 * (df + n)) - gammaln(0.5 * df) - 0.5 * n * np.log(df * np.pi) - 0.5 * log_det
+    )
+    quad = np.sum(w * w, axis=1)
+    log_q = log_norm - 0.5 * (df + n) * np.log1p(quad / df)
+    return samples, log_q
+
+
+def _evaluate_unconstrained_logp(
+    model: Model,
+    samples: np.ndarray,
+    *,
+    vectorize: bool = True,
+    compile_kwargs: dict | None = None,
+) -> np.ndarray:
+    """Evaluate ``model.logp(jacobian=True)`` for a batch of unconstrained parameter vectors."""
+    compile_kwargs = compile_kwargs or {}
+    (logp_single,), single_input = pm.pytensorf.join_nonshared_inputs(
+        model.initial_point(),
+        [model.logp(jacobian=True)],
+        model.value_vars,
+    )
+    cast_samples = samples.astype(single_input.type.dtype, copy=False)
+
+    if vectorize:
+        phi_sym = pt.matrix("phi", shape=cast_samples.shape, dtype=single_input.type.dtype)
+        batched_logp = vectorize_graph(logp_single, replace={single_input: phi_sym})
+        fn = pm.pytensorf.compile(
+            [phi_sym],
+            batched_logp,
+            **{"on_unused_input": "ignore", **compile_kwargs},
+        )
+        fn.trust_input = True
+        return np.asarray(fn(cast_samples), dtype=np.float64)
+
+    fn = pm.pytensorf.compile(
+        [single_input],
+        logp_single,
+        **{"on_unused_input": "ignore", **compile_kwargs},
+    )
+    fn.trust_input = True
+    return np.asarray([float(fn(row)) for row in cast_samples], dtype=np.float64)
+
+
+def _transform_unconstrained_samples(
+    model: Model,
+    samples: np.ndarray,
+    *,
+    vectorize_draws: bool = True,
+    return_unconstrained: bool = True,
+    compile_kwargs: dict | None = None,
+) -> tuple[Dataset, Dataset | None]:
+    """Transform raveled unconstrained draws into constrained and optional unconstrained datasets."""
+    compile_kwargs = compile_kwargs or {}
+    initial_point = model.initial_point()
+    draws, n = samples.shape
+    vars_to_sample = [*model.free_RVs, *model.deterministics]
+    var_names = [v.name for v in vars_to_sample]
+
+    orig_constrained_vars = model.value_vars
+    orig_outputs = model.replace_rvs_by_values(vars_to_sample)
+    if return_unconstrained:
+        orig_outputs.extend(model.value_vars)
+
+    shapes = [initial_point[v.name].shape for v in orig_constrained_vars]
+
+    if vectorize_draws:
+        samples_pt = pt.matrix("samples", shape=(draws, n), dtype=samples.dtype)
+        constrained_vars = unpack_last_axis(samples_pt, shapes)
+        outputs = vectorize_graph(
+            orig_outputs, replace=dict(zip(orig_constrained_vars, constrained_vars))
+        )
+        fn = pm.pytensorf.compile(
+            [samples_pt],
+            outputs,
+            trust_input=True,
+            **{"on_unused_input": "ignore", **compile_kwargs},
+        )
+        output_buffers = fn(samples)
+    else:
+        sample_pt = pt.vector("sample", shape=(n,), dtype=samples.dtype)
+        constrained_vars = unpack_last_axis(sample_pt, shapes)
+        outputs = vectorize_graph(
+            orig_outputs, replace=dict(zip(orig_constrained_vars, constrained_vars))
+        )
+        fn = pm.pytensorf.compile(
+            [sample_pt],
+            outputs,
+            trust_input=True,
+            **{"on_unused_input": "ignore", **compile_kwargs},
+        )
+        output_buffers = []
+        for out_draw in fn(samples[0]):
+            output_buffer = np.empty((draws, *out_draw.shape), dtype=out_draw.dtype)
+            output_buffer[0] = out_draw
+            output_buffers.append(output_buffer)
+        for i in range(1, draws):
+            for out_buffer, out_draw in zip(output_buffers, fn(samples[i])):
+                out_buffer[i] = out_draw
+
+    return _outputs_to_posterior_datasets(model, var_names, output_buffers, return_unconstrained)
+
+
+def _importance_sampled_laplace_draws(
+    *,
+    mean: np.ndarray,
+    covariance: np.ndarray,
+    draws: int,
+    model: Model,
+    method: Literal["psis", "psir"],
+    proposal_df: float,
+    proposal_draws: int | None,
+    vectorize_draws: bool = True,
+    return_unconstrained: bool = True,
+    random_seed=None,
+    compile_kwargs: dict | None = None,
+) -> tuple[Dataset, Dataset | None, ImportanceSamplingResult]:
+    """Generate importance-sampled Laplace draws from a multivariate Student-t proposal."""
+    if proposal_draws is None:
+        # Sampling without replacement under PSIS requires more proposal draws than target draws.
+        n_proposal = 4 * draws if method == "psis" else draws
+    else:
+        if proposal_draws <= 0:
+            raise ValueError(f"`proposal_draws` must be positive, got {proposal_draws}")
+        n_proposal = proposal_draws
+
+    rng = np.random.default_rng(random_seed)
+    samples, log_q = _sample_mvt_proposal(mean, covariance, n_proposal, proposal_df, rng)
+    log_p = _evaluate_unconstrained_logp(
+        model, samples, vectorize=vectorize_draws, compile_kwargs=compile_kwargs
+    )
+
+    is_res = _run_importance_sampling(
+        samples=samples[None],
+        logP=log_p[None],
+        logQ=log_q[None],
+        num_draws=draws,
+        method=method,
+        random_seed=rng,
+    )
+    for msg in is_res.warnings:
+        warnings.warn(msg, UserWarning, stacklevel=2)
+    if is_res.pareto_k is not None and is_res.pareto_k > PARETO_K_WARNING_THRESHOLD:
+        warnings.warn(
+            f"Pareto k = {is_res.pareto_k:.2f} exceeds {PARETO_K_WARNING_THRESHOLD}: "
+            "Laplace importance-sampling approximation may be unreliable.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    posterior_ds, unconstrained_ds = _transform_unconstrained_samples(
+        model,
+        is_res.samples.astype(mean.dtype, copy=False),
+        vectorize_draws=vectorize_draws,
+        return_unconstrained=return_unconstrained,
+        compile_kwargs=compile_kwargs,
+    )
+    return posterior_ds, unconstrained_ds, is_res
 
 
 def draws_from_laplace_approx(
@@ -267,56 +525,7 @@ def draws_from_laplace_approx(
             for out_buffer, out_draw in zip(output_buffers, fn(mean, sigma)):
                 out_buffer[i] = out_draw
 
-    model_coords, model_dims = coords_and_dims_for_inferencedata(model)
-    posterior = {
-        var_name: out_buffer[None]
-        for var_name, out_buffer in (
-            zip(var_names, output_buffers, strict=not return_unconstrained)
-        )
-    }
-    posterior_dataset = dict_to_dataset(
-        posterior, coords=model_coords, dims=model_dims, inference_library=pm
-    )
-    unconstrained_posterior_dataset = None
-
-    if return_unconstrained:
-        unconstrained_posterior = {
-            var.name: out_buffer[None]
-            for var, out_buffer in zip(
-                model.value_vars, output_buffers[len(posterior) :], strict=True
-            )
-        }
-        # Attempt to map constrained dims to unconstrained dims
-        for var_name, var_draws in unconstrained_posterior.items():
-            if not is_transformed_name(var_name):
-                # constrained == unconstrained, dims already shared
-                continue
-            constrained_dims = model_dims.get(get_untransformed_name(var_name))
-            if constrained_dims is None or (len(constrained_dims) != (var_draws.ndim - 2)):
-                continue
-            # Reuse dims from constrained variable if they match in length with unconstrained draws
-            inferred_dims = []
-            for i, (constrained_dim, unconstrained_dim_length) in enumerate(
-                zip(constrained_dims, var_draws.shape[2:], strict=True)
-            ):
-                if model_coords.get(constrained_dim) is not None and (
-                    len(model_coords[constrained_dim]) == unconstrained_dim_length
-                ):
-                    # Assume coordinates map. This could be fooled, by e.g., having a transform that reverses values
-                    inferred_dims.append(constrained_dim)
-                else:
-                    # Size mismatch (e.g., Simplex), make no assumption about mapping
-                    inferred_dims.append(f"{var_name}_dim_{i}")
-            model_dims[var_name] = inferred_dims
-
-        unconstrained_posterior_dataset = dict_to_dataset(
-            unconstrained_posterior,
-            coords=model_coords,
-            dims=model_dims,
-            inference_library=pm,
-        )
-
-    return posterior_dataset, unconstrained_posterior_dataset
+    return _outputs_to_posterior_datasets(model, var_names, output_buffers, return_unconstrained)
 
 
 def fit_laplace(
@@ -333,9 +542,12 @@ def fit_laplace(
     include_transformed: bool = True,
     freeze_model: bool = True,
     gradient_backend: GradientBackend = "pytensor",
-    chains: None | int = None,
+    chains: int | None = None,
     draws: int = 500,
     vectorize_draws: bool = True,
+    importance_sampling: Literal["psis", "psir"] | None = None,
+    proposal_df: float = 5.0,
+    proposal_draws: int | None = None,
     optimizer_kwargs: dict | None = None,
     compile_kwargs: dict | None = None,
 ) -> DataTree:
@@ -390,6 +602,20 @@ def fit_laplace(
         ``scipy.optimize.basinhopping`` will be used. See the documentation of these functions for details.
     vectorize_draws: bool, default True
         Whether to natively vectorize the random function or take one at a time in a python loop.
+    importance_sampling : {"psis", "psir"} or None, optional
+        Optional importance-sampling correction using a multivariate Student-t proposal centered
+        at the Laplace mode and covariance in unconstrained space:
+
+        - ``None`` (default): draw directly from the Gaussian Laplace approximation.
+        - ``"psis"``: Pareto-smoothed importance sampling without replacement (defaults to
+          ``4 * draws`` proposal draws unless ``proposal_draws`` is specified).
+        - ``"psir"``: Pareto-smoothed importance resampling with replacement.
+    proposal_df : float, default 5.0
+        Degrees of freedom for the multivariate Student-t proposal when ``importance_sampling``
+        is enabled.
+    proposal_draws : int, optional
+        Number of proposal draws to evaluate before importance resampling. Defaults to
+        ``4 * draws`` when ``importance_sampling="psis"`` and ``draws`` when ``"psir"``.
     compile_kwargs: dict, optional
         Additional keyword arguments to pass to pytensor.function.
 
@@ -427,6 +653,18 @@ def fit_laplace(
             "chains argument has been deprecated. "
             "The behavior can be recreated by unstacking draws into multiple chains after fitting"
         )
+
+    if importance_sampling is not None:
+        importance_sampling = importance_sampling.lower()
+    if importance_sampling not in VALID_LAPLACE_IMPORTANCE_SAMPLING:
+        raise ValueError(
+            f"Invalid importance_sampling method {importance_sampling!r}. "
+            "Expected one of 'psis', 'psir', or None."
+        )
+    if importance_sampling is not None and proposal_df <= 0:
+        raise ValueError(f"`proposal_df` must be positive, got {proposal_df}")
+    if importance_sampling is not None and proposal_draws is not None and proposal_draws <= 0:
+        raise ValueError(f"`proposal_draws` must be positive, got {proposal_draws}")
 
     compile_kwargs = {} if compile_kwargs is None else compile_kwargs
     optimizer_kwargs = {} if optimizer_kwargs is None else optimizer_kwargs
@@ -486,15 +724,37 @@ def fit_laplace(
         )
 
     # We override the posterior/unconstrained_posterior from find_MAP
-    idata["posterior"], unconstrained_posterior = draws_from_laplace_approx(
-        mean=idata.fit["mean_vector"].values,
-        covariance=idata.fit["covariance_matrix"].values,
-        draws=draws,
-        return_unconstrained=include_transformed,
-        model=model,
-        vectorize_draws=vectorize_draws,
-        random_seed=random_seed,
-    )
+    if importance_sampling is None:
+        idata["posterior"], unconstrained_posterior = draws_from_laplace_approx(
+            mean=idata.fit["mean_vector"].values,
+            covariance=idata.fit["covariance_matrix"].values,
+            draws=draws,
+            return_unconstrained=include_transformed,
+            model=model,
+            vectorize_draws=vectorize_draws,
+            random_seed=random_seed,
+            compile_kwargs=compile_kwargs,
+        )
+    else:
+        idata["posterior"], unconstrained_posterior, is_res = _importance_sampled_laplace_draws(
+            mean=idata.fit["mean_vector"].values,
+            covariance=idata.fit["covariance_matrix"].values,
+            draws=draws,
+            model=model,
+            method=importance_sampling,
+            proposal_df=proposal_df,
+            proposal_draws=proposal_draws,
+            vectorize_draws=vectorize_draws,
+            return_unconstrained=include_transformed,
+            random_seed=random_seed,
+            compile_kwargs=compile_kwargs,
+        )
+        idata.fit["importance_sampling_method"] = xr.DataArray(importance_sampling)
+        if is_res.pareto_k is not None:
+            idata.fit["pareto_k"] = xr.DataArray(is_res.pareto_k)
+        if is_res.ess is not None:
+            idata.fit["importance_sampling_ess"] = xr.DataArray(is_res.ess)
+
     if include_transformed:
         idata.unconstrained_posterior = unconstrained_posterior
     return idata
