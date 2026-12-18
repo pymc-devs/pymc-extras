@@ -321,6 +321,10 @@ def register_pymc_distribution(name: str, distribution: type) -> None:
     A `Prior` keeps the class resolved at construction time;
     re-registering a name afterwards affects new instances only.
 
+    The `.preliz` property and `.constrain()` resolve through the `pymc`
+    namespace directly and ignore the registry: a registered-only name is
+    not available to them.
+
     Examples
     --------
     Register a distribution that is not in the `pymc` namespace.
