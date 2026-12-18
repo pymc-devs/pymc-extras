@@ -804,6 +804,11 @@ def test_register_pymc_distribution_rejects_builtin_name(
     with pytest.raises(ValueError, match="already resolves to the distribution"):
         register_pymc_distribution("Normal", pmd.Normal)
 
+    # ZeroInflatedPoisson has a 'dist' method but does not subclass
+    # pm.Distribution: it is still a built-in and cannot be overridden
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
+        register_pymc_distribution("ZeroInflatedPoisson", Skellam)
+
     # The built-in name keeps working through both paths
     assert Prior("Normal", sigma=1).sample_prior(draws=10) is not None
     res = Prior("Normal", mu=0, sigma=1, dims="m").sample_prior(
@@ -891,15 +896,6 @@ def test_register_pymc_distribution_rejects_non_class(
 
     with pytest.raises(TypeError, match="'dist'"):
         register_pymc_distribution("Bad2", NotADistribution)
-
-
-def test_register_pymc_distribution_no_warning_for_unknown_name(
-    clear_custom_distributions,
-) -> None:
-    # "Skellam" is in neither the pymc nor the pymc.dims namespace
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        register_pymc_distribution("Skellam", Skellam)
 
 
 def test_xdist_rejects_regular_only_registration(

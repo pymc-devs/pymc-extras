@@ -367,15 +367,10 @@ def register_pymc_distribution(name: str, distribution: type) -> None:
             "from that signature, so it cannot be used"
         )
 
-    if is_dim:
-        registry, namespace, namespace_base = CUSTOM_DIM_DISTRIBUTIONS, pmd, pmd.DimDistribution
-    else:
-        registry, namespace, namespace_base = CUSTOM_DISTRIBUTIONS, pm, pm.Distribution
+    registry, namespace = (CUSTOM_DIM_DISTRIBUTIONS, pmd) if is_dim else (CUSTOM_DISTRIBUTIONS, pm)
 
     namespace_distribution = getattr(namespace, name, None)
-    if isinstance(namespace_distribution, type) and issubclass(
-        namespace_distribution, namespace_base
-    ):
+    if callable(getattr(namespace_distribution, "dist", None)):
         raise ValueError(
             f"{name!r} already resolves to the distribution "
             f"{namespace.__name__}.{namespace_distribution.__name__}; "
@@ -1087,7 +1082,10 @@ class Prior:
         """
         resolved = self._dim_distribution if xdist else self._regular_distribution
         if isinstance(resolved, UnsupportedDistributionError):
-            raise resolved
+            # A new error object each time: re-raising the stored one would
+            # keep growing its traceback (and the locals it captures) on
+            # every failed creation attempt.
+            raise UnsupportedDistributionError(*resolved.args)
         return resolved
 
     def _create_centered_variable(self, name: str, xdist: bool = False):
