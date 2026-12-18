@@ -46,6 +46,24 @@ def transition_probability_tests(steps, n_states, n_lags, n_draws, atol):
 
 
 class TestDiscreteMarkovRV:
+    @pytest.mark.parametrize("invalid", [-1, 3])
+    @pytest.mark.parametrize("n_lags", [1, 2])
+    @pytest.mark.parametrize("time_varying_P", [False, True])
+    def test_logp_rejects_out_of_support_states(self, invalid, n_lags, time_varying_P):
+        steps = 5 - n_lags
+        time_shape = (steps,) if time_varying_P else ()
+        P = np.full((2,) + time_shape + (3,) * (n_lags + 1), 1 / 3)
+        x = np.array([[0, 2, invalid, 1, 2], [2, 1, 0, 2, 0]])
+        chain = DiscreteMarkovChain.dist(
+            P=P,
+            steps=steps,
+            n_lags=n_lags,
+            time_varying_P=time_varying_P,
+            init_dist=pm.Categorical.dist([1 / 3] * 3),
+        )
+
+        np.testing.assert_allclose(pm.logp(chain, x).eval(), [-np.inf, -5 * np.log(3)])
+
     def test_fail_if_P_not_square(self):
         P = pt.eye(3, 2)
         x0 = pm.Categorical.dist(p=np.ones(3) / 3)
