@@ -147,13 +147,14 @@ def get_sm_state_from_output_name(res, name):
 def statsmodels_filter(data, a0, P0, c, d, T, Z, R, H, Q):
     """
     Filter ``data`` through statsmodels with the given matrices, for use as a reference. Missing
-    entries of ``data`` are marked with ``NaN``.
+    entries of ``data`` are marked with ``NaN``. Time-varying matrices take the time axis last, as
+    in statsmodels.
     """
     mod = sm.tsa.statespace.MLEModel(data, k_states=T.shape[0], k_posdef=Q.shape[0])
-    mod.ssm["obs_intercept"] = np.expand_dims(d, -1)
+    mod.ssm["obs_intercept"] = d if d.ndim == 2 else np.expand_dims(d, -1)
     mod.ssm["design"] = Z
     mod.ssm["obs_cov"] = H
-    mod.ssm["state_intercept"] = np.expand_dims(c, -1)
+    mod.ssm["state_intercept"] = c if c.ndim == 2 else np.expand_dims(c, -1)
     mod.ssm["transition"] = T
     mod.ssm["selection"] = R
     mod.ssm["state_cov"] = Q
