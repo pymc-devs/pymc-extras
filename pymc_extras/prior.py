@@ -320,10 +320,13 @@ def register_pymc_distribution(name: str, distribution: type) -> None:
 
     A `Prior` keeps the class resolved at construction time;
     re-registering a name afterwards affects new instances only.
+    Copies of an existing `Prior`, `from_dict`, and `constrain` build
+    a new instance by name, so they look the name up again and may
+    pick up a re-registered class.
 
-    The `.preliz` property and `.constrain()` resolve through the `pymc`
-    namespace directly and ignore the registry: a registered-only name is
-    not available to them.
+    The `.preliz` property and `.constrain()` look the name up in
+    PreliZ and ignore the registry: a registered-only name is not
+    available to them.
 
     Examples
     --------
@@ -920,12 +923,15 @@ class Prior:
         try:
             self._regular_distribution = _get_pymc_distribution(distribution)
         except UnsupportedDistributionError as error:
-            self._regular_distribution = error
+            # Drop the traceback so the stored error does not keep the
+            # frames (and their local variables) alive as long as the
+            # `Prior` instance.
+            self._regular_distribution = error.with_traceback(None)
 
         try:
             self._dim_distribution = _get_pymc_dim_distribution(distribution)
         except UnsupportedDistributionError as error:
-            self._dim_distribution = error
+            self._dim_distribution = error.with_traceback(None)
 
     @property
     def transform(self) -> str | None:

@@ -1,5 +1,7 @@
+import gc
 import json
 import warnings
+import weakref
 
 from copy import deepcopy
 
@@ -949,6 +951,30 @@ def test_prior_keeps_class_resolved_at_construction(
     assert (new.variable >= 0).all()
 
 
+def test_stored_error_does_not_keep_caller_variables_alive() -> None:
+    # The error stored for a name missing on one path must not carry its
+    # traceback: the traceback keeps the frames that were running when the
+    # Prior was built, along with their local variables, alive as long as
+    # the Prior instance
+    class Big:
+        pass
+
+    ref: weakref.ref | None = None
+
+    def build() -> Prior:
+        nonlocal ref
+        big = Big()
+        ref = weakref.ref(big)
+        # ZeroInflatedPoisson exists in the pymc namespace but has no
+        # pymc.dims version, so the dim lookup stores an error
+        return Prior("ZeroInflatedPoisson", psi=0.5, mu=3)
+
+    build()
+
+    gc.collect()
+    assert ref() is None
+
+
 def test_xdist_end_to_end_with_dim_only_registration(
     clear_custom_distributions,
 ) -> None:
@@ -1567,7 +1593,6 @@ class TestCensored:
         "ignore:The `pymc.dims` module is experimental and may contain critical bugs"
     )
     def test_censored_xdist(self):
-
         coords = {
             "batch": range(2),
             "city": range(3),
@@ -1602,7 +1627,6 @@ class TestCensored:
 )
 class TestXDist:
     def test_xdist_serialization(self):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
@@ -1654,7 +1678,6 @@ class TestXDist:
 
     @pytest.mark.parametrize("transform", (None, "exp"))
     def test_xdist_prior(self, transform):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
@@ -1689,7 +1712,6 @@ class TestXDist:
         assert equivalent_models(prior_m, expected_prior_m)
 
     def test_xdist_likelihood(self):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
