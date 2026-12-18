@@ -7,7 +7,11 @@ from better_optimize import basinhopping, minimize
 from better_optimize.constants import minimize_method
 from pymc import Model
 from pymc.blocking import DictToArrayBijection, RaveledVars
-from pymc.pytensorf import join_nonshared_inputs
+from pymc.pytensorf import join_nonshared_inputs, resolve_backend_compile_kwargs
+from pymc.tuning.scipy_interface import (
+    scipy_optimize_funcs_from_loss,
+    set_optimizer_function_defaults,
+)
 from pymc.util import RandomSeed
 from pytensor.tensor.variable import TensorVariable
 from xarray import DataTree
@@ -16,10 +20,9 @@ from pymc_extras.inference.laplace_approx.idata import (
     add_data_to_inference_data,
     add_optimizer_result_to_inference_data,
 )
-from pymc_extras.inference.laplace_approx.laplace import draws_from_laplace_approx
-from pymc_extras.inference.laplace_approx.scipy_interface import (
-    scipy_optimize_funcs_from_loss,
-    set_optimizer_function_defaults,
+from pymc_extras.inference.laplace_approx.laplace import (
+    _resolve_gradient_backend,
+    draws_from_laplace_approx,
 )
 
 
@@ -32,7 +35,8 @@ def fit_dadvi(
     use_grad: bool | None = None,
     use_hessp: bool | None = None,
     use_hess: bool | None = None,
-    gradient_backend: str = "pytensor",
+    gradient_backend: str | None = None,
+    backend: str | None = None,
     compile_kwargs: dict | None = None,
     random_seed: RandomSeed = None,
     progressbar: bool = True,
@@ -69,11 +73,15 @@ def fit_dadvi(
         Other methods such as L-BFGS-B might be faster but potentially more brittle and may not converge exactly to
         the optimum.
 
-    gradient_backend: str
-        Which backend to use to compute gradients. Must be one of "jax" or "pytensor". Default is "pytensor".
+    gradient_backend: str, optional
+        Deprecated: derivatives are always taken by PyTensor. ``"jax"`` is treated as ``backend="jax"``.
+
+    backend: str, optional
+        Computational backend, one of "numba", "c" or "jax". Defaults to the PyTensor default mode.
 
     compile_kwargs: dict, optional
-        Additional keyword arguments to pass to `pytensor.function`
+        Additional keyword arguments to pass to `pytensor.function`. ``compile_kwargs["mode"]`` cannot be
+        combined with ``backend``.
 
     use_grad: bool, optional
         If True, pass the gradient function to `scipy.optimize.minimize` (where it is referred to as `jac`).
@@ -103,6 +111,8 @@ def fit_dadvi(
     Faster, More Accurate, and Even More Black Box. Journal of Machine Learning Research, 25(18), 1–39.
     """
 
+    backend = _resolve_gradient_backend(gradient_backend, backend, compile_kwargs)
+    compile_kwargs = resolve_backend_compile_kwargs(backend, compile_kwargs)
     model = pymc.modelcontext(model) if model is None else model
     do_basinhopping = optimizer_method == "basinhopping"
     minimizer_kwargs = optimizer_kwargs.pop("minimizer_kwargs", {})
@@ -137,7 +147,6 @@ def fit_dadvi(
         use_grad=use_grad,
         use_hessp=use_hessp,
         use_hess=use_hess,
-        gradient_backend=gradient_backend,
         compile_kwargs=compile_kwargs,
         inputs_are_flat=True,
     )
@@ -183,9 +192,10 @@ def fit_dadvi(
             **optimizer_kwargs,
         )
 
-    raveled_optimized = RaveledVars(result.x, dadvi_initial_point.point_map_info)
+    # Under a JAX compile scipy can hand back a JAX array, which the draw function rejects
+    opt_var_params = np.asarray(result.x)
+    raveled_optimized = RaveledVars(opt_var_params, dadvi_initial_point.point_map_info)
 
-    opt_var_params = result.x
     opt_means, opt_log_sds = np.split(opt_var_params, 2)
 
     posterior, unconstrained_posterior = draws_from_laplace_approx(
