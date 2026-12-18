@@ -79,6 +79,20 @@ Create a prior with a custom transform function by registering it with
 
     custom_distribution = Prior("Normal", transform="square")
 
+Create a prior with a distribution that is not in the `pymc` namespace by
+registering it with `register_pymc_distribution`.
+
+.. code-block:: python
+
+    from pymc_extras.prior import register_pymc_distribution
+
+    from my_package import CustomDistribution
+
+
+    register_pymc_distribution("CustomDistribution", CustomDistribution)
+
+    custom_distribution = Prior("CustomDistribution")
+
 """
 
 from __future__ import annotations
@@ -258,22 +272,188 @@ def _dims_to_str(obj: tuple[str, ...]) -> str:
     return "(" + ", ".join(f'"{i}"' if isinstance(i, str) else str(i) for i in obj) + ")"
 
 
+CUSTOM_DISTRIBUTIONS: dict[str, type] = {}
+"""Registry of regular PyMC distributions for the `Prior` class.
+
+Holds classes with a `dist` classmethod: `pm.Distribution` subclasses,
+bare classes such as `pymc_extras.distributions.Skellam`, and wrappers.
+"""
+
+CUSTOM_DIM_DISTRIBUTIONS: dict[str, type[DimDistribution]] = {}
+"""Registry of pymc.dims distributions for the `Prior` class, used with xdist=True."""
+
+
+def register_pymc_distribution(name: str, distribution: type) -> None:
+    """Register a custom PyMC distribution to be used in the `Prior` class.
+
+    The registry is picked from the class itself: a
+    `pymc.dims.DimDistribution` subclass is registered for xdist usage, and
+    a class with a `dist` classmethod (including `pm.Distribution`
+    subclasses and bare classes such as `pymc_extras.distributions.Skellam`)
+    is registered for the regular path.
+
+    Parameters
+    ----------
+    name : str
+        The name of the distribution. Must not already resolve to a
+        distribution in the `pymc` or `pymc.dims` namespace.
+    distribution : type
+        The distribution class. Must be a `pymc.dims.DimDistribution`
+        subclass or provide a `dist` classmethod with named parameters.
+
+    Notes
+    -----
+    Registering a name that already resolves to a distribution in the
+    `pymc` or `pymc.dims` namespace raises `ValueError`: the registry only
+    adds new names and does not override built-ins.
+
+    Re-registering a custom name with a different class emits a
+    `UserWarning`.
+
+    The `dist` classmethod of `distribution` must declare named parameters,
+    not only ``*args``/``**kwargs``: the `Prior` class reads the parameter
+    names from that signature to validate and pass parameters.
+
+    Names that are already module attributes of `pymc_extras.prior` (such
+    as "Censored") are not reachable through the module-level
+    `pymc_extras.prior.<Name>` accessor.
+
+    A `Prior` keeps the class resolved at construction time;
+    re-registering a name afterwards affects new instances only.
+    Copies of an existing `Prior`, `from_dict`, and `constrain` build
+    a new instance by name, so they look the name up again and may
+    pick up a re-registered class.
+
+    The `.preliz` property and `.constrain()` look the name up in
+    PreliZ and ignore the registry: a registered-only name is not
+    available to them.
+
+    Examples
+    --------
+    Register a distribution that is not in the `pymc` namespace.
+
+    .. code-block:: python
+
+        from pymc_extras.prior import Prior, register_pymc_distribution
+
+        from pymc_extras.distributions import Skellam
+
+
+        register_pymc_distribution("Skellam", Skellam)
+
+        prior = Prior("Skellam", mu1=5, mu2=2, dims="match")
+
+    Register a pymc.dims class for xdist usage (inferred from the class).
+
+    .. code-block:: python
+
+        import pymc.dims as pmd
+
+        from pymc_extras.prior import register_pymc_distribution
+
+
+        register_pymc_distribution("MyNormal", pmd.Normal)
+
+    """
+    if not isinstance(distribution, type):
+        raise TypeError(f"distribution must be a class, got {type(distribution).__name__}")
+
+    import pymc.dims as pmd
+
+    is_dim = issubclass(distribution, pmd.DimDistribution)
+    if not is_dim and not callable(getattr(distribution, "dist", None)):
+        raise TypeError(
+            f"{distribution!r} is not a pymc.dims.DimDistribution and has no "
+            "'dist' classmethod; it cannot be used in the Prior class"
+        )
+
+    if not _get_pymc_parameters(distribution):
+        raise TypeError(
+            f"{distribution!r} does not declare named parameters in its "
+            "'dist' classmethod; the Prior class reads the parameter names "
+            "from that signature, so it cannot be used"
+        )
+
+    registry, namespace = (CUSTOM_DIM_DISTRIBUTIONS, pmd) if is_dim else (CUSTOM_DISTRIBUTIONS, pm)
+
+    namespace_distribution = getattr(namespace, name, None)
+    if callable(getattr(namespace_distribution, "dist", None)):
+        raise ValueError(
+            f"{name!r} already resolves to the distribution "
+            f"{namespace.__name__}.{namespace_distribution.__name__}; "
+            "register_pymc_distribution does not override built-in names, "
+            "use a different name"
+        )
+
+    existing = registry.get(name)
+    if existing is not None and existing is not distribution:
+        warnings.warn(
+            f"Re-registering {name!r}: {existing.__name__} will be replaced by "
+            f"{distribution.__name__} in the Prior class",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    registry[name] = distribution
+
+
 def _get_pymc_distribution(name: str) -> type[pm.Distribution]:
+    if name in CUSTOM_DISTRIBUTIONS:
+        return CUSTOM_DISTRIBUTIONS[name]
+
     try:
         return getattr(pm, name)
     except AttributeError:
-        raise UnsupportedDistributionError(f"PyMC doesn't have a distribution of name {name!r}")
+        pass
+
+    if name in CUSTOM_DIM_DISTRIBUTIONS:
+        raise UnsupportedDistributionError(
+            f"{name!r} is only registered as a pymc.dims distribution; "
+            "register a regular distribution class to use it without xdist=True"
+        )
+    raise UnsupportedDistributionError(
+        f"PyMC doesn't have a distribution of name {name!r}. "
+        "Use register_pymc_distribution to add it."
+    )
 
 
 def _get_pymc_dim_distribution(name: str) -> type[DimDistribution]:
+    if name in CUSTOM_DIM_DISTRIBUTIONS:
+        return CUSTOM_DIM_DISTRIBUTIONS[name]
+
     import pymc.dims as pmd
 
     try:
         return getattr(pmd, name)
     except AttributeError:
+        pass
+
+    if name in CUSTOM_DISTRIBUTIONS:
         raise UnsupportedDistributionError(
-            f"PyMC.dims doesn't have a distribution of name {name!r}"
+            f"{name!r} is only registered as a regular distribution; "
+            "register a pymc.dims class to use it with xdist=True"
         )
+    raise UnsupportedDistributionError(
+        f"PyMC.dims doesn't have a distribution of name {name!r}. "
+        "Use register_pymc_distribution to add it."
+    )
+
+
+def _resolve_any_distribution(name: str) -> type:
+    """Resolve a distribution for construction-time introspection.
+
+    Tries the regular path first and then the pymc.dims path, so a `Prior`
+    referencing a dim-only registered distribution can still be constructed.
+    Variable creation uses the classes resolved once in the distribution
+    setter, not a fresh lookup of the name.
+    """
+    try:
+        return _get_pymc_distribution(name)
+    except UnsupportedDistributionError as regular_error:
+        try:
+            return _get_pymc_dim_distribution(name)
+        except UnsupportedDistributionError:
+            raise regular_error from None
 
 
 Transform = Callable[[pt.TensorLike], pt.TensorLike]
@@ -691,8 +871,12 @@ class Prior:
     }
     """Available non-centered distributions and their default parameters."""
 
-    pymc_distribution: type[pm.Distribution]
-    """The PyMC distribution class."""
+    pymc_distribution: type
+    """The distribution class resolved at construction time.
+
+    Can also be a `pymc.dims` class when the name is only registered for
+    xdist usage.
+    """
 
     @validate_call
     def __init__(
@@ -731,7 +915,23 @@ class Prior:
             raise AttributeError("Can't change the distribution")
 
         self._distribution = distribution
-        self.pymc_distribution = _get_pymc_distribution(distribution)
+        # Resolve the classes once so validation and variable creation agree
+        # even if the name is re-registered later. Each creation path stores
+        # either its class or the error raised when the name is not available
+        # on that path.
+        self.pymc_distribution = _resolve_any_distribution(distribution)
+        try:
+            self._regular_distribution = _get_pymc_distribution(distribution)
+        except UnsupportedDistributionError as error:
+            # Drop the traceback so the stored error does not keep the
+            # frames (and their local variables) alive as long as the
+            # `Prior` instance.
+            self._regular_distribution = error.with_traceback(None)
+
+        try:
+            self._dim_distribution = _get_pymc_dim_distribution(distribution)
+        except UnsupportedDistributionError as error:
+            self._dim_distribution = error.with_traceback(None)
 
     @property
     def transform(self) -> str | None:
@@ -882,17 +1082,29 @@ class Prior:
         else:
             return self.dim_handler(value.create_variable(child_name), value.dims or ())
 
+    def _creation_distribution(self, xdist: bool) -> type:
+        """Return the distribution class resolved at construction time.
+
+        Variable creation does not re-resolve the name, so re-registering a
+        name after a `Prior` was built does not change existing instances.
+        When the name was not available on the requested path at construction
+        time, the error captured then is raised.
+        """
+        resolved = self._dim_distribution if xdist else self._regular_distribution
+        if isinstance(resolved, UnsupportedDistributionError):
+            # A new error object each time: re-raising the stored one would
+            # keep growing its traceback (and the locals it captures) on
+            # every failed creation attempt.
+            raise UnsupportedDistributionError(*resolved.args)
+        return resolved
+
     def _create_centered_variable(self, name: str, xdist: bool = False):
         parameters = {
             param: self._create_parameter(param, value, name, xdist=xdist)
             for param, value in self.parameters.items()
         }
-        if xdist:
-            pymc_distribution = _get_pymc_dim_distribution(self.distribution)
-            core_dims_kwargs = {"core_dims": self.core_dims}
-        else:
-            pymc_distribution = self.pymc_distribution
-            core_dims_kwargs = {}
+        pymc_distribution = self._creation_distribution(xdist)
+        core_dims_kwargs = {"core_dims": self.core_dims} if xdist else {}
 
         return pymc_distribution(name, **parameters, **core_dims_kwargs, dims=self.dims)
 
@@ -921,12 +1133,8 @@ class Prior:
             for param in self.parameters.keys()
             if param not in defaults
         }
-        if xdist:
-            pymc_distribution = _get_pymc_dim_distribution(self.distribution)
-            core_dims_kwargs = {"core_dims": self.core_dims}
-        else:
-            pymc_distribution = self.pymc_distribution
-            core_dims_kwargs = {}
+        pymc_distribution = self._creation_distribution(xdist)
+        core_dims_kwargs = {"core_dims": self.core_dims} if xdist else {}
 
         offset = pymc_distribution(
             f"{name}_offset",
@@ -1860,5 +2068,7 @@ def __getattr__(name: str):
     if name.startswith("__"):
         raise AttributeError(name)
 
-    _get_pymc_distribution(name)
+    # Resolve through either registry so a name registered only as a
+    # pymc.dims class works here the way it does in Prior()
+    _resolve_any_distribution(name)
     return partial(Prior, distribution=name)

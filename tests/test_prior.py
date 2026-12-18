@@ -1,4 +1,7 @@
+import gc
 import json
+import warnings
+import weakref
 
 from copy import deepcopy
 
@@ -23,6 +26,7 @@ from pymc_extras.deserialize import (
     deserialize,
     register_deserialization,
 )
+from pymc_extras.distributions import Skellam
 from pymc_extras.prior import (
     Censored,
     MuAlreadyExistsError,
@@ -34,6 +38,7 @@ from pymc_extras.prior import (
     UnsupportedShapeError,
     VariableFactory,
     handle_dims,
+    register_pymc_distribution,
     register_tensor_transform,
     sample_prior,
 )
@@ -766,6 +771,240 @@ def test_custom_transform() -> None:
     )
 
 
+@pytest.fixture
+def clear_custom_distributions(monkeypatch):
+    monkeypatch.setattr(pr, "CUSTOM_DISTRIBUTIONS", {})
+    monkeypatch.setattr(pr, "CUSTOM_DIM_DISTRIBUTIONS", {})
+
+
+def test_register_pymc_distribution(clear_custom_distributions) -> None:
+    register_pymc_distribution("Skellam", Skellam)
+
+    dist = Prior("Skellam", mu1=5, mu2=2)
+    prior = dist.sample_prior(draws=10)
+
+    assert prior.variable.shape == (1, 10)
+    assert prior.variable.dtype.kind == "i"
+
+
+def test_register_pymc_distribution_with_dims(clear_custom_distributions) -> None:
+    register_pymc_distribution("Skellam", Skellam)
+
+    dist = Prior("Skellam", mu1=5, mu2=2, dims="match")
+    prior = dist.sample_prior(coords={"match": ["A", "B"]}, draws=10)
+
+    assert prior.variable.dims == ("chain", "draw", "match")
+
+
+def test_register_pymc_distribution_rejects_builtin_name(
+    clear_custom_distributions,
+) -> None:
+    # "Normal" also exists in the pymc namespace: registration is rejected
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
+        register_pymc_distribution("Normal", pm.HalfNormal)
+
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
+        register_pymc_distribution("Normal", pmd.Normal)
+
+    # ZeroInflatedPoisson has a 'dist' method but does not subclass
+    # pm.Distribution: it is still a built-in and cannot be overridden
+    with pytest.raises(ValueError, match="already resolves to the distribution"):
+        register_pymc_distribution("ZeroInflatedPoisson", Skellam)
+
+    # The built-in name keeps working through both paths
+    assert Prior("Normal", sigma=1).sample_prior(draws=10) is not None
+    res = Prior("Normal", mu=0, sigma=1, dims="m").sample_prior(
+        coords={"m": ["A", "B"]}, draws=10, xdist=True
+    )
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
+def test_register_pymc_distribution_ignores_non_distribution_attributes(
+    clear_custom_distributions,
+) -> None:
+    # "dims" is a module attribute of pymc, not a distribution: no conflict
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        register_pymc_distribution("dims", Skellam)
+
+    dist = Prior("dims", mu1=5, mu2=2)
+    assert dist.sample_prior(draws=10) is not None
+
+
+def test_register_pymc_distribution_rejects_unnamed_dist_parameters(
+    clear_custom_distributions,
+) -> None:
+    # The Prior class reads parameter names from the 'dist' signature
+    class VarArgs:
+        @classmethod
+        def dist(cls, *args, **kwargs):
+            return pm.Normal.dist(*args, **kwargs)
+
+    with pytest.raises(TypeError, match="named parameters"):
+        register_pymc_distribution("VarArgs", VarArgs)
+
+
+def test_register_pymc_distribution_warns_on_reregistration(
+    clear_custom_distributions,
+) -> None:
+    class OtherSkellam:
+        @classmethod
+        def dist(cls, mu1, mu2):
+            return pm.Poisson.dist(mu=mu1 + mu2)
+
+    register_pymc_distribution("Skellam", Skellam)
+
+    with pytest.warns(UserWarning, match="will be replaced by"):
+        register_pymc_distribution("Skellam", OtherSkellam)
+
+    # Re-registering with the same class is silent
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        register_pymc_distribution("Skellam", OtherSkellam)
+
+
+def test_module_level_access_with_registered_distribution(
+    clear_custom_distributions,
+) -> None:
+    register_pymc_distribution("Skellam", Skellam)
+
+    dist = pr.Skellam(mu1=5, mu2=2)
+
+    assert dist == Prior("Skellam", mu1=5, mu2=2)
+
+
+def test_module_level_access_with_dim_only_registration(
+    clear_custom_distributions,
+) -> None:
+    # A name registered only as a pymc.dims class is reachable through the
+    # module accessor, like it is through Prior()
+    register_pymc_distribution("MyNormal", pmd.Normal)
+
+    dist = pr.MyNormal(mu=0, sigma=1, dims="m")
+    assert dist == Prior("MyNormal", mu=0, sigma=1, dims="m")
+
+    res = dist.sample_prior(coords={"m": ["A", "B"]}, draws=5, xdist=True)
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
+def test_register_pymc_distribution_rejects_non_class(
+    clear_custom_distributions,
+) -> None:
+    with pytest.raises(TypeError, match="must be a class"):
+        register_pymc_distribution("Bad", 42)
+
+    class NotADistribution:
+        pass
+
+    with pytest.raises(TypeError, match="'dist'"):
+        register_pymc_distribution("Bad2", NotADistribution)
+
+
+def test_xdist_rejects_regular_only_registration(
+    clear_custom_distributions,
+) -> None:
+    # Skellam is only registered for the regular path: xdist creation
+    # fails with the clear error, not a TypeError
+    register_pymc_distribution("Skellam", Skellam)
+
+    dist = Prior("Skellam", mu1=5, mu2=2, dims="m")
+    with pytest.raises(UnsupportedDistributionError, match="xdist=True"):
+        dist.sample_prior(coords={"m": ["A", "B"]}, xdist=True)
+
+
+def test_regular_rejects_dim_only_registration(
+    clear_custom_distributions,
+) -> None:
+    # MyNormal is only registered for the xdist path: construction is
+    # lenient for parameter introspection, but regular variable creation
+    # fails with the clear error
+    register_pymc_distribution("MyNormal", pmd.Normal)
+
+    dist = Prior("MyNormal", mu=0, sigma=1, dims="m")
+
+    with pm.Model(coords={"m": ["A", "B"]}):
+        with pytest.raises(UnsupportedDistributionError, match="xdist"):
+            dist.create_variable("x")
+
+
+def test_prior_keeps_class_resolved_at_construction(
+    clear_custom_distributions,
+) -> None:
+    # Re-registering a name after a Prior was built does not change the
+    # existing instance; only new instances pick up the new class
+    register_pymc_distribution("Foo", pm.Normal)
+    dist = Prior("Foo", mu=0, sigma=1, dims="m")
+
+    with pytest.warns(UserWarning, match="will be replaced by"):
+        register_pymc_distribution("Foo", pm.Exponential)
+
+    coords = {"m": ["A", "B"]}
+
+    # The existing Prior still creates variables with the class resolved at
+    # construction: Exponential would reject the Normal parameters
+    old = dist.sample_prior(coords=coords, draws=10)
+    assert old.variable.dims == ("chain", "draw", "m")
+
+    # A new Prior resolves the re-registered class: 'lam' is only valid for
+    # Exponential, so construction itself would fail with the old class
+    new = Prior("Foo", lam=1, dims="m").sample_prior(coords=coords, draws=10)
+    assert (new.variable >= 0).all()
+
+
+def test_stored_error_does_not_keep_caller_variables_alive() -> None:
+    # The error stored for a name missing on one path must not carry its
+    # traceback: the traceback keeps the frames that were running when the
+    # Prior was built, along with their local variables, alive as long as
+    # the Prior instance
+    class Big:
+        pass
+
+    ref: weakref.ref | None = None
+
+    def build() -> Prior:
+        nonlocal ref
+        big = Big()
+        ref = weakref.ref(big)
+        # ZeroInflatedPoisson exists in the pymc namespace but has no
+        # pymc.dims version, so the dim lookup stores an error
+        return Prior("ZeroInflatedPoisson", psi=0.5, mu=3)
+
+    build()
+
+    gc.collect()
+    assert ref() is None
+
+
+def test_xdist_end_to_end_with_dim_only_registration(
+    clear_custom_distributions,
+) -> None:
+    # The name "MyNormal" is not in the pymc.dims namespace: the xdist
+    # path resolves it from the dim registry
+    register_pymc_distribution("MyNormal", pmd.Normal)
+
+    coords = {"m": ["A", "B"]}
+    dist = Prior("MyNormal", mu=0, sigma=1, dims="m")
+
+    res = dist.sample_prior(coords=coords, draws=7, xdist=True)
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
+def test_same_name_two_classes_one_per_path(clear_custom_distributions) -> None:
+    # A custom name can be registered for both paths: each registry keeps
+    # its own class, and re-registering the other path is not a conflict
+    register_pymc_distribution("MyHalfNormal", pm.HalfNormal)
+    register_pymc_distribution("MyHalfNormal", pmd.HalfNormal)
+
+    coords = {"m": ["A", "B"]}
+    dist = Prior("MyHalfNormal", sigma=1, dims="m")
+
+    res = dist.sample_prior(coords=coords, draws=10)
+    assert (res.variable >= 0).all()
+
+    res = dist.sample_prior(coords=coords, draws=10, xdist=True)
+    assert res.variable.dims == ("chain", "draw", "m")
+
+
 def test_custom_transform_comes_first() -> None:
     # function in pytensor.tensor
     register_tensor_transform("square", lambda x: 2 * x)
@@ -1354,7 +1593,6 @@ class TestCensored:
         "ignore:The `pymc.dims` module is experimental and may contain critical bugs"
     )
     def test_censored_xdist(self):
-
         coords = {
             "batch": range(2),
             "city": range(3),
@@ -1389,7 +1627,6 @@ class TestCensored:
 )
 class TestXDist:
     def test_xdist_serialization(self):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
@@ -1441,7 +1678,6 @@ class TestXDist:
 
     @pytest.mark.parametrize("transform", (None, "exp"))
     def test_xdist_prior(self, transform):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
@@ -1476,7 +1712,6 @@ class TestXDist:
         assert equivalent_models(prior_m, expected_prior_m)
 
     def test_xdist_likelihood(self):
-
         mu = pmd.as_xtensor([1, 2, 3], dims=("city",))
         sigma = DataArray([4, 5], dims=("country",))
         dims = ("city", "batch", "country")
