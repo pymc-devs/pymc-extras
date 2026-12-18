@@ -504,8 +504,8 @@ def _build_forecast_model(
 
         # For exogenous-data-driven matrices the time dimension comes from the
         # data shared variable, not from the n_timesteps symbolic.  Replace the
-        # shared variables with concatenated training + scenario tensors so the
-        # [n_train:] slice below yields the correct forecast portion.
+        # shared variables with the scenario inserted after the start period so the
+        # [t0_idx:] slice below yields the correct forecast portion.
         # TODO: Is there a way to handle this in a fully symbolic way, without having to
         #  run the full scan on training data to get the system's state at the start date?
         if scenario is not None and ss_mod._needs_exog_data:
@@ -520,7 +520,7 @@ def _build_forecast_model(
                     if isinstance(forecast_data, pd.DataFrame)
                     else np.asarray(forecast_data)
                 )
-                combined = np.concatenate([train_val, fc_val], axis=0)
+                combined = np.insert(train_val, t0_idx + 1, fc_val, axis=0)
                 exog_replace[forecast_model[name]] = pt.as_tensor_variable(combined, name=name)
             if exog_replace:
                 forecast_matrices = graph_replace(
@@ -530,9 +530,9 @@ def _build_forecast_model(
         forecast_names = MATRIX_NAMES[2:]  # c, d, T, Z, R, H, Q
         time_varying_names = ss_mod.ssm.time_varying_names
         # Start one step early: the transition into the first forecast period uses the
-        # matrices of the last training period, and its observation is discarded.
+        # matrices of the start period, and its observation is discarded.
         forecast_matrices = [
-            m[n_train - 1 :] if SHORT_NAME_TO_LONG[name] in time_varying_names else m
+            m[t0_idx:] if SHORT_NAME_TO_LONG[name] in time_varying_names else m
             for m, name in zip(forecast_matrices, forecast_names)
         ]
 

@@ -13,6 +13,7 @@ from pytensor.compile import SharedVariable
 from pytensor.graph.traversal import graph_inputs
 from xarray import DataTree
 
+from pymc_extras.statespace.models import BayesianVARMAX
 from pymc_extras.statespace.models import structural as st
 from tests.statespace.test_utilities import (
     load_nile_test_data,
@@ -521,6 +522,51 @@ def test_forecast_aligns_scenario_columns_by_name(rng):
         forecast(["x2", "x1"]).forecast_observed.values,
         forecast(["x1", "x2"]).forecast_observed.values,
     )
+
+
+def test_forecast_from_earlier_start_uses_matrices_of_start_period():
+    """A trend and exogenous scenario forecast from inside the sample continue from that date."""
+    index = pd.date_range("2000-01-01", periods=20, freq="D")
+    data = pd.DataFrame({"y1": np.arange(1.0, 21.0), "y2": np.arange(1.0, 21.0)}, index=index)
+    ss_mod = BayesianVARMAX(
+        order=(1, 0), endog_names=["y1", "y2"], exog_state_names=["x"], trend="ct", verbose=False
+    )
+
+    values = {
+        "x0": np.zeros(ss_mod.k_states),
+        "P0": np.eye(ss_mod.k_states) * 1e-8,
+        "trend_params": [[0.0, 1.0], [0.0, 1.0]],
+        "ar_params": np.zeros((2, 1, 2)),
+        "state_cov": np.eye(2) * 1e-8,
+        "beta_exog": [[1.0], [2.0]],
+    }
+
+    with pm.Model(coords=ss_mod.coords):
+        pm.Data(
+            "exogenous_data",
+            np.zeros((20, 1)),
+            dims=ss_mod.data_info["exogenous_data"]["dims"],
+        )
+        for name, value in values.items():
+            pm.Deterministic(name, pt.as_tensor(np.asarray(value)), dims=ss_mod.param_dims[name])
+        ss_mod.build_statespace_graph(data)
+        idata = pm.sample_prior_predictive(draws=1, random_seed=1)
+
+    scenario = pd.DataFrame(
+        {"x": np.full(4, 100.0)}, index=index[4] + pd.to_timedelta(np.arange(1, 5), "D")
+    )
+    forecast = ss_mod.forecast(
+        idata,
+        group="prior",
+        start=index[4],
+        periods=4,
+        scenario={"exogenous_data": scenario},
+        random_seed=1,
+        verbose=False,
+    ).forecast_observed
+
+    expected = np.arange(6.0, 10.0)[:, None] + [100.0, 200.0]
+    assert_allclose(forecast.isel(chain=0, draw=0), expected, atol=1e-2)
 
 
 @pytest.mark.filterwarnings("ignore:No time index found on the supplied data.")
