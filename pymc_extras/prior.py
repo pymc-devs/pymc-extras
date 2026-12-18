@@ -766,7 +766,7 @@ class Prior:
     better.
 
     - `preliz` attribute to get the equivalent distribution in `preliz`
-    - `sample_prior` method to sample from the prior
+    - `sample` method to sample from the prior
     - `to_graph` get a dummy model graph with the distribution
     - `constrain` to shift the distribution to a different range
 
@@ -1495,7 +1495,7 @@ class Prior:
             and self.core_dims == other.core_dims
         )
 
-    def sample_prior(
+    def sample(
         self,
         coords=None,
         name: str = "variable",
@@ -1533,11 +1533,49 @@ class Prior:
             )
 
             coords = {"channel": ["C1", "C2", "C3"]}
-            prior = dist.sample_prior(coords=coords)
+            prior = dist.sample(coords=coords)
 
         """
         return sample_prior(
             factory=self,
+            coords=coords,
+            name=name,
+            xdist=xdist,
+            **sample_prior_predictive_kwargs,
+        )
+
+    def sample_prior(
+        self,
+        coords=None,
+        name: str = "variable",
+        xdist: bool = False,
+        **sample_prior_predictive_kwargs,
+    ) -> Dataset:
+        """Deprecated alias for `Prior.sample`.
+
+        Parameters
+        ----------
+        coords : dict[str, list[str]], optional
+            The coordinates for the variable, by default None.
+            Only required if the dims are specified.
+        name : str, optional
+            The name of the variable, by default "variable".
+        sample_prior_predictive_kwargs : dict
+            Additional arguments to pass to `pm.sample_prior_predictive`.
+
+        Returns
+        -------
+        Dataset
+            The dataset of the prior samples.
+
+        """
+        warnings.warn(
+            "The `sample_prior` method is deprecated, use `sample` instead. `sample_prior` "
+            "will be removed in a future version.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sample(
             coords=coords,
             name=name,
             xdist=xdist,
@@ -1707,7 +1745,7 @@ class Censored:
         censored_normal = Censored(normal, lower=0)
 
         coords = {"channel": range(3)}
-        samples = censored_normal.sample_prior(coords=coords)
+        samples = censored_normal.sample(coords=coords)
 
     """
 
@@ -1776,7 +1814,7 @@ class Censored:
             upper=data["upper"],
         )
 
-    def sample_prior(
+    def sample(
         self,
         coords=None,
         name: str = "variable",
@@ -1810,11 +1848,49 @@ class Censored:
             dist = Censored(gamma, lower=0.5)
 
             coords = {"channel": ["C1", "C2", "C3"]}
-            prior = dist.sample_prior(coords=coords)
+            prior = dist.sample(coords=coords)
 
         """
         return sample_prior(
             factory=self,
+            coords=coords,
+            name=name,
+            xdist=xdist,
+            **sample_prior_predictive_kwargs,
+        )
+
+    def sample_prior(
+        self,
+        coords=None,
+        name: str = "variable",
+        xdist: bool = False,
+        **sample_prior_predictive_kwargs,
+    ) -> Dataset:
+        """Deprecated alias for `Censored.sample`.
+
+        Parameters
+        ----------
+        coords : dict[str, list[str]], optional
+            The coordinates for the variable, by default None.
+            Only required if the dims are specified.
+        name : str, optional
+            The name of the variable, by default "var".
+        sample_prior_predictive_kwargs : dict
+            Additional arguments to pass to `pm.sample_prior_predictive`.
+
+        Returns
+        -------
+        Dataset
+            The dataset of the prior samples.
+
+        """
+        warnings.warn(
+            "The `sample_prior` method is deprecated, use `sample` instead. `sample_prior` "
+            "will be removed in a future version.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sample(
             coords=coords,
             name=name,
             xdist=xdist,
@@ -2061,7 +2137,7 @@ def __getattr__(name: str):
         import pymc_extras.prior as pr
 
         dist = pr.Normal(mu=pr.Normal(), sigma=pr.HalfNormal(), dims="channel")
-        samples = dist.sample_prior(coords={"channel": ["C1", "C2", "C3"]})
+        samples = dist.sample(coords={"channel": ["C1", "C2", "C3"]})
 
     """
     # Ignore Python internal attributes needed for introspection
