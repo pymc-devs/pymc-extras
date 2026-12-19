@@ -102,3 +102,14 @@ def test_model_table():
  beta_subject_penalty =  Potential(f(beta_subject))      subject[20]
 """
     assert [s.strip() for s in table_txt.splitlines()] == [s.strip() for s in expected.splitlines()]
+
+
+def test_model_table_inferred_dim_length():
+    with pm.Model() as model:
+        pm.Data("ages", [20, 35], dims="person")
+        pm.Normal("effect", dims="person")
+
+    assert "person[2]" in get_text(model_table(model))
+
+    pm.set_data({"ages": [20, 35, 42]}, model=model)
+    assert "person[3]" in get_text(model_table(model))
