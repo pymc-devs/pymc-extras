@@ -14,7 +14,7 @@ from pymc.distributions import SymbolicRandomVariable
 from pymc.logprob.transforms import Transform
 from pymc.model.fgraph import (
     ModelDeterministic,
-    ModelNamed,
+    ModelVar,
     fgraph_from_model,
     model_deterministic,
     model_free_rv,
@@ -175,7 +175,7 @@ def vip_reparam_node(
     name: str,
     dims: list[Variable],
     transform: Transform | None,
-) -> tuple[ModelDeterministic, ModelNamed]:
+) -> tuple[ModelDeterministic, ModelVar]:
     if not isinstance(node.op, RandomVariable | SymbolicRandomVariable):
         raise TypeError("Op should be RandomVariable type")
     # FIXME: This is wrong when size is None
