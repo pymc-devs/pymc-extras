@@ -177,6 +177,16 @@ def _scan_messages(core, *, init, emissions_seq, log_P, time_varying):
     return seq.owner.inputs[0]
 
 
+def _hmm_log_alpha_init(batch_logp_emissions, log_init_joint, n_lags):
+    """Joint log probability of the first ``n_lags`` states and their emissions."""
+    log_alpha_init = log_init_joint
+    for j in range(n_lags):
+        e_j = batch_logp_emissions[..., j]  # (n_states, *batch) over state j
+        insert = tuple(i for i in range(n_lags) if i != j)
+        log_alpha_init = log_alpha_init + (pt.expand_dims(e_j, insert) if insert else e_j)
+    return log_alpha_init
+
+
 def _hmm_forward_log_alphas(
     batch_logp_emissions, log_init_joint, log_P, n_lags, time_varying=False
 ):
@@ -188,13 +198,7 @@ def _hmm_forward_log_alphas(
     with their emissions; each transition then sums out the oldest state ``s_{t-n_lags}`` and
     folds in the newest emission ``p(y_t | s_t)``. For ``n_lags == 1`` this is the standard filter.
     """
-    # Seed: joint init logp over the n_lags leading state axes, plus each position's emission
-    # placed on its own axis.
-    log_alpha_init = log_init_joint
-    for j in range(n_lags):
-        e_j = batch_logp_emissions[..., j]  # (n_states, *batch) over state j
-        insert = tuple(i for i in range(n_lags) if i != j)
-        log_alpha_init = log_alpha_init + (pt.expand_dims(e_j, insert) if insert else e_j)
+    log_alpha_init = _hmm_log_alpha_init(batch_logp_emissions, log_init_joint, n_lags)
 
     # Transitions consume the emissions for steps n_lags .. T-1 (the seed used 0 .. n_lags-1).
     emissions_seq = pt.moveaxis(batch_logp_emissions[..., n_lags:], -1, 0)
@@ -310,8 +314,9 @@ def discrete_markov_chain_marginalized_conditional(op, inputs, dep_rvs):
     we return a :class:`DiscreteMarkovChain` with ``time_varying_P=True``, which already has both an
     exact logp and a sampler, giving a loggable *and* sampleable conditional without a bespoke Op.
 
-    Its two parameters come from a forward-backward pass (the same ``alpha`` filter used by the
-    marginal logp, plus the backward ``beta`` messages):
+    Only the initial ``alpha`` message is needed. Each transition conditions on the previous
+    ``n_lags`` states, so earlier emissions drop out and the backward ``beta`` messages
+    account for future emissions.
 
     - ``init_dist``, the smoothed distribution over the first ``n_lags`` states,
       ``gamma ∝ alpha_{n_lags-1} · beta_{n_lags-1}``. For a single lag this is a
@@ -343,9 +348,7 @@ def discrete_markov_chain_marginalized_conditional(op, inputs, dep_rvs):
     )
     log_init_joint, log_P = _hmm_log_init_and_transition(chain, chain_shape, batch_chain_value)
     time_varying = chain_op.time_varying_P
-    log_alphas = _hmm_forward_log_alphas(
-        batch_logp_emissions, log_init_joint, log_P, n_lags, time_varying
-    )  # trace (n_lags,) * n_lags leading state axes
+    log_alpha_init = _hmm_log_alpha_init(batch_logp_emissions, log_init_joint, n_lags)
     log_betas = _hmm_backward_log_betas(batch_logp_emissions, log_P, n_lags, time_varying)
 
     # Smoothed distribution over the first n_lags states, proportional to
@@ -354,7 +357,7 @@ def discrete_markov_chain_marginalized_conditional(op, inputs, dep_rvs):
     # lag it is a plain Categorical (with an explicit length-1 lag axis so batch dims are read
     # correctly); for higher order it is the (correlated) joint over the n_lags states, which
     # JointCategorical takes with one axis per lag, exactly as the message pass produces it.
-    log_gamma_init = log_alphas[0] + log_betas[0]  # ((k,) * n_lags, *batch)
+    log_gamma_init = log_alpha_init + log_betas[0]  # ((k,) * n_lags, *batch)
     log_gamma_init = pt.moveaxis(
         log_gamma_init, tuple(range(n_lags)), tuple(range(-n_lags, 0))
     )  # (*batch, (k,) * n_lags)
