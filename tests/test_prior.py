@@ -792,7 +792,7 @@ def test_register_pymc_distribution(clear_custom_distributions) -> None:
     register_pymc_distribution("Skellam", Skellam)
 
     dist = Prior("Skellam", mu1=5, mu2=2)
-    prior = dist.sample_prior(draws=10)
+    prior = dist.sample(draws=10)
 
     assert prior.variable.shape == (1, 10)
     assert prior.variable.dtype.kind == "i"
@@ -802,7 +802,7 @@ def test_register_pymc_distribution_with_dims(clear_custom_distributions) -> Non
     register_pymc_distribution("Skellam", Skellam)
 
     dist = Prior("Skellam", mu1=5, mu2=2, dims="match")
-    prior = dist.sample_prior(coords={"match": ["A", "B"]}, draws=10)
+    prior = dist.sample(coords={"match": ["A", "B"]}, draws=10)
 
     assert prior.variable.dims == ("chain", "draw", "match")
 
@@ -823,8 +823,8 @@ def test_register_pymc_distribution_rejects_builtin_name(
         register_pymc_distribution("ZeroInflatedPoisson", Skellam)
 
     # The built-in name keeps working through both paths
-    assert Prior("Normal", sigma=1).sample_prior(draws=10) is not None
-    res = Prior("Normal", mu=0, sigma=1, dims="m").sample_prior(
+    assert Prior("Normal", sigma=1).sample(draws=10) is not None
+    res = Prior("Normal", mu=0, sigma=1, dims="m").sample(
         coords={"m": ["A", "B"]}, draws=10, xdist=True
     )
     assert res.variable.dims == ("chain", "draw", "m")
@@ -839,7 +839,7 @@ def test_register_pymc_distribution_ignores_non_distribution_attributes(
         register_pymc_distribution("dims", Skellam)
 
     dist = Prior("dims", mu1=5, mu2=2)
-    assert dist.sample_prior(draws=10) is not None
+    assert dist.sample(draws=10) is not None
 
 
 def test_register_pymc_distribution_rejects_unnamed_dist_parameters(
@@ -894,7 +894,7 @@ def test_module_level_access_with_dim_only_registration(
     dist = pr.MyNormal(mu=0, sigma=1, dims="m")
     assert dist == Prior("MyNormal", mu=0, sigma=1, dims="m")
 
-    res = dist.sample_prior(coords={"m": ["A", "B"]}, draws=5, xdist=True)
+    res = dist.sample(coords={"m": ["A", "B"]}, draws=5, xdist=True)
     assert res.variable.dims == ("chain", "draw", "m")
 
 
@@ -920,7 +920,7 @@ def test_xdist_rejects_regular_only_registration(
 
     dist = Prior("Skellam", mu1=5, mu2=2, dims="m")
     with pytest.raises(UnsupportedDistributionError, match="xdist=True"):
-        dist.sample_prior(coords={"m": ["A", "B"]}, xdist=True)
+        dist.sample(coords={"m": ["A", "B"]}, xdist=True)
 
 
 def test_regular_rejects_dim_only_registration(
@@ -953,12 +953,12 @@ def test_prior_keeps_class_resolved_at_construction(
 
     # The existing Prior still creates variables with the class resolved at
     # construction: Exponential would reject the Normal parameters
-    old = dist.sample_prior(coords=coords, draws=10)
+    old = dist.sample(coords=coords, draws=10)
     assert old.variable.dims == ("chain", "draw", "m")
 
     # A new Prior resolves the re-registered class: 'lam' is only valid for
     # Exponential, so construction itself would fail with the old class
-    new = Prior("Foo", lam=1, dims="m").sample_prior(coords=coords, draws=10)
+    new = Prior("Foo", lam=1, dims="m").sample(coords=coords, draws=10)
     assert (new.variable >= 0).all()
 
 
@@ -996,7 +996,7 @@ def test_xdist_end_to_end_with_dim_only_registration(
     coords = {"m": ["A", "B"]}
     dist = Prior("MyNormal", mu=0, sigma=1, dims="m")
 
-    res = dist.sample_prior(coords=coords, draws=7, xdist=True)
+    res = dist.sample(coords=coords, draws=7, xdist=True)
     assert res.variable.dims == ("chain", "draw", "m")
 
 
@@ -1009,10 +1009,10 @@ def test_same_name_two_classes_one_per_path(clear_custom_distributions) -> None:
     coords = {"m": ["A", "B"]}
     dist = Prior("MyHalfNormal", sigma=1, dims="m")
 
-    res = dist.sample_prior(coords=coords, draws=10)
+    res = dist.sample(coords=coords, draws=10)
     assert (res.variable >= 0).all()
 
-    res = dist.sample_prior(coords=coords, draws=10, xdist=True)
+    res = dist.sample(coords=coords, draws=10, xdist=True)
     assert res.variable.dims == ("chain", "draw", "m")
 
 
