@@ -195,12 +195,10 @@ def exog_from_idata(ss_mod: "PyMCStateSpace", idata: DataTree, group: str) -> di
     exog : dict mapping str to dict
         One ``pm.Data`` keyword mapping per exogenous variable, omitting any the group does not
         hold.
-
-    Raises
-    ------
-    ValueError
-        If ``idata`` has no group named ``group``.
     """
+    if not ss_mod.data_names:
+        return {}
+
     variables = _require_group(idata, group).data_vars
 
     recovered: dict[str, dict] = {}

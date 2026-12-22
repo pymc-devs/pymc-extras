@@ -592,7 +592,9 @@ def forecast(
         [data_name] = ss_mod.data_names
         scenario = {data_name: scenario}
 
-    scenario_coords = coords_from_idata(ss_mod, idata, "constant_data")
+    # Only exogenous data is certain to be recorded as constant data.
+    scenario_group = "constant_data" if ss_mod._needs_exog_data else "observed_data"
+    scenario_coords = coords_from_idata(ss_mod, idata, scenario_group)
     scenario: dict = ss_mod._validate_scenario_data(scenario, scenario_coords, verbose=verbose)
 
     ss_mod._validate_forecast_args(

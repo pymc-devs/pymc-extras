@@ -230,6 +230,16 @@ def test_recovered_exog_can_be_registered(exog_fit):
     assert registered["data_exog"].get_value().shape == exog.shape
 
 
+def test_constant_data_is_required_only_by_models_with_exogenous_data(exog_fit):
+    mod, idata, *_ = exog_fit
+    idata_without_constants = idata.filter(lambda node: node.name != "constant_data")
+    mod_without_exog = st.LevelTrend(order=2, innovations_order=1).build(verbose=False)
+
+    assert exog_from_idata(mod_without_exog, idata_without_constants, "constant_data") == {}
+    with pytest.raises(ValueError, match="no 'constant_data' group"):
+        exog_from_idata(mod, idata_without_constants, "constant_data")
+
+
 def test_missing_observed_data_names_what_the_group_holds(exog_fit):
     mod, idata, *_ = exog_fit
 
