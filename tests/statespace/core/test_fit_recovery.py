@@ -4,6 +4,7 @@ import pymc as pm
 import pytensor
 import pytensor.tensor as pt
 import pytest
+import xarray as xr
 
 import pymc_extras.statespace.models.structural as st
 
@@ -14,7 +15,7 @@ from pymc_extras.statespace.core.fit_recovery import (
     exog_from_idata,
     verify_group,
 )
-from pymc_extras.statespace.utils.constants import MISSING_FILL
+from pymc_extras.statespace.utils.constants import MISSING_FILL, OBSERVED_LIKELIHOOD_NAME
 
 floatX = pytensor.config.floatX
 
@@ -178,6 +179,21 @@ def test_recovered_data_matches_the_fit(exog_fit):
     assert recovered.index.equals(data.index)
     assert recovered.index.freq == data.index.freq
     np.testing.assert_allclose(recovered.values, data.values)
+
+
+def test_recovering_data_leaves_the_idata_index_unchanged():
+    index = pd.date_range("2020-01-01", periods=5, freq="D")
+    index.freq = None
+    observed = xr.Dataset(
+        {OBSERVED_LIKELIHOOD_NAME: (("time", "observed_state"), np.zeros((5, 1)))},
+        coords={"time": index, "observed_state": ["y"]},
+    )
+    idata = xr.DataTree.from_dict({"observed_data": observed})
+
+    recovered = data_from_idata(idata, "observed_data")
+
+    assert recovered.index.freq == "D"
+    assert idata["observed_data"].indexes["time"].freq is None
 
 
 def test_recovered_exog_matches_the_fit(exog_fit):

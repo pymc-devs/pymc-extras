@@ -19,6 +19,7 @@ from pymc_extras.statespace.utils.constants import (
 from pymc_extras.statespace.utils.data_tools import (
     NO_FREQ_INFO_WARNING,
     NO_TIME_INDEX_WARNING,
+    preprocess_pandas_data,
 )
 from tests.statespace.test_utilities import load_nile_test_data
 
@@ -124,6 +125,22 @@ def test_data_index_is_coord(f, warning, create_model):
     with warning:
         _, pymc_model = create_model(f)
     assert TIME_DIM in pymc_model.coords
+
+
+def test_preprocessing_leaves_the_callers_data_unchanged():
+    index = pd.date_range("2020-01-01", periods=5, freq="D")
+    index.freq = None
+    frame = pd.DataFrame({"y": np.zeros(5)}, index=index)
+    series = pd.Series(np.zeros(5), index=index)
+
+    for data in (frame, series):
+        with pytest.warns(UserWarning, match=NO_FREQ_INFO_WARNING):
+            _, processed_index = preprocess_pandas_data(data, n_obs=1)
+
+        assert processed_index.freq == "D"
+        assert data.index.freq is None
+
+    assert series.name is None
 
 
 def make_model(index):
