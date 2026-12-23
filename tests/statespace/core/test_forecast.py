@@ -3,6 +3,7 @@ from functools import partial
 import numpy as np
 import pandas as pd
 import pymc as pm
+import pytensor
 import pytensor.tensor as pt
 import pytest
 import xarray as xr
@@ -13,12 +14,15 @@ from pytensor.compile import SharedVariable
 from pytensor.graph.traversal import graph_inputs
 from xarray import DataTree
 
+from pymc_extras.statespace import BayesianETS, BayesianSARIMAX, BayesianVARMAX
+from pymc_extras.statespace.filters.distributions import KalmanFilterRV
 from pymc_extras.statespace.models import structural as st
 from tests.statespace.test_utilities import (
     load_nile_test_data,
     make_statespace_mod,
 )
 
+floatX = pytensor.config.floatX
 nile = load_nile_test_data()
 
 
@@ -860,3 +864,52 @@ def test_forecast_valid_index(exog_pymc_mod, exog_ss_mod, exog_data):
 
     assert forecasts.forecast_latent.shape[2] == n_periods
     assert forecasts.forecast_observed.shape[2] == n_periods
+
+
+@pytest.mark.parametrize(
+    "mod, params",
+    [
+        (
+            BayesianSARIMAX(order=(1, 0, 0), verbose=False),
+            {"ar_params": [0.5], "sigma_state": 1.0},
+        ),
+        (
+            BayesianVARMAX(
+                endog_names=["y1", "y2"],
+                order=(1, 0),
+                stationary_initialization=True,
+                verbose=False,
+            ),
+            {"ar_params": 0.5 * np.eye(2)[:, None, :], "state_cov": np.eye(2)},
+        ),
+        (
+            BayesianETS(
+                order=("A", "N", "N"),
+                endog_names=["y"],
+                stationary_initialization=True,
+                verbose=False,
+            ),
+            {"initial_level": 0.0, "alpha": 0.5, "sigma_state": 1.0},
+        ),
+    ],
+    ids=["SARIMAX", "VARMAX", "ETS"],
+)
+def test_forecast_from_a_closed_form_likelihood(mod, params, rng):
+    """A closed-form likelihood registers no constant data, so prior draws lack that group."""
+    data = pd.DataFrame(
+        rng.normal(size=(20, mod.k_endog)).astype(floatX),
+        index=pd.date_range("2020-01-01", periods=20, freq="D"),
+        columns=mod.observed_states,
+    )
+    with pm.Model(coords=mod.coords) as pymc_model:
+        for name, value in params.items():
+            pm.Deterministic(name, pt.as_tensor(np.asarray(value, dtype=floatX)))
+        mod.build_statespace_graph(data)
+        idata = pm.sample_prior_predictive(draws=2, random_seed=rng)
+
+    assert not isinstance(pymc_model["obs"].owner.op, KalmanFilterRV)
+
+    forecast = mod.forecast(idata, periods=3, group="prior", random_seed=rng, verbose=False)
+
+    assert forecast.sizes["time"] == 3
+    assert np.isfinite(forecast["forecast_observed"]).all()
