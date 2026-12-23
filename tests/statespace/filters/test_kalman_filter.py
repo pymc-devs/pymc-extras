@@ -755,6 +755,8 @@ class TestConvergentFilter:
         cls.convergent_joseph = cls._compile(ConvergentFilter(use_joseph_form=True))
         cls.standard_stationary_P0 = cls._compile_with_stationary_P0(StandardFilter())
         cls.convergent_stationary_P0 = cls._compile_with_stationary_P0(ConvergentFilter())
+        cls.standard_scaled_loss = cls._compile_with_loss_scaled_by_Q(StandardFilter())
+        cls.convergent_scaled_loss = cls._compile_with_loss_scaled_by_Q(ConvergentFilter())
 
     @staticmethod
     def _compile(kfilter) -> Callable:
@@ -763,6 +765,13 @@ class TestConvergentFilter:
         loss = outputs[-1].sum()
         grads = pt.grad(loss, inputs[1:])
         return pytensor.function(inputs, [*outputs, loss, *grads], on_unused_input="ignore")
+
+    @staticmethod
+    def _compile_with_loss_scaled_by_Q(kfilter) -> Callable:
+        """Like _compile, with the log-likelihood scaled by Q, so its adjoint depends on Q."""
+        inputs, outputs = initialize_filter(kfilter)
+        loss = inputs[-1].sum() * outputs[-1].sum()
+        return pytensor.function(inputs, [loss, *pt.grad(loss, inputs[1:])])
 
     @staticmethod
     def _compile_with_stationary_P0(kfilter) -> Callable:
@@ -833,6 +842,14 @@ class TestConvergentFilter:
         grads_conv = self.convergent_stationary_P0(*vals)
         names = [name for name in GRAD_NAMES if name != "d_P0"]
         assert_results_match(grads_std, grads_conv, names, err_prefix="stationary P0: ")
+
+    def test_gradient_with_parameter_dependent_adjoint_matches_standard(self, rng):
+        """When the loss scales the log-likelihood by a parameter, the adjoint on the
+        log-likelihood depends on that parameter, which must not change the filter's gradient."""
+        vals = _make_stationary_system(5, 2, 5, 100, rng)
+        grads_std = self.standard_scaled_loss(*vals)
+        grads_conv = self.convergent_scaled_loss(*vals)
+        assert_results_match(grads_std, grads_conv, GRAD_NAMES, err_prefix="scaled loss: ")
 
     def test_asserts_nan_symbolic_data(self, rng):
         """For fully symbolic data, NaN should be caught by a runtime Assert op."""

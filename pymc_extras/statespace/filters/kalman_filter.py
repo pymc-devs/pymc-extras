@@ -1288,7 +1288,7 @@ class ConvergentKalmanOp(SymbolicOp):
         # all other output adjoints are assumed disconnected (see class docstring).
         data_, a0_, P0_, c_, d_, T_, Z_, R_, H_, Q_ = inputs
         _, a_hat_sym, _, P_hat_sym, _, k_sym = outputs
-        dll = output_grads[4]
+        dll = disconnected_grad(output_grads[4])
 
         # Split the recorded per-step sequences at the convergence step `k_sym`. The
         # pre-convergence slice is `[:k_sym]` and the post-convergence slice is `[k_sym:]`;
