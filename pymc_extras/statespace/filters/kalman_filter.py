@@ -1408,6 +1408,7 @@ class ConvergentKalmanOp(SymbolicOp):
         ) = pt.grad(
             loss_tr,
             [data_, a0_, P0_, c_, d_, T_, Z_, R_, H_, Q_],
+            consider_constant=inputs,
             disconnected_inputs="ignore",
         )
 
