@@ -1,6 +1,11 @@
+from unittest import mock
+
+import better_optimize
 import numpy as np
 import pymc as pm
 import pytest
+
+from pymc.tuning.scipy_interface import scipy_optimize_funcs_from_loss as funcs
 
 import pymc_extras as pmx
 
@@ -13,11 +18,7 @@ def rng():
     return np.random.default_rng(seed)
 
 
-@pytest.mark.parametrize(
-    "mode, gradient_backend",
-    [(None, "pytensor")],
-)
-def test_fit_dadvi_basic(mode, gradient_backend):
+def test_fit_dadvi_basic():
     # Example from BDA3, section 4.1 (same as Laplace test)
     y = np.array([2642, 3503, 4358], dtype=np.float64)
     n = y.size
@@ -34,8 +35,6 @@ def test_fit_dadvi_basic(mode, gradient_backend):
             optimizer_method="trust-ncg",
             n_fixed_draws=draws,
             n_draws=draws,
-            compile_kwargs={"mode": mode},
-            gradient_backend=gradient_backend,
         )
 
     assert idata["posterior"]["mu"].shape == (1, draws)
@@ -65,6 +64,36 @@ def test_fit_dadvi_outside_model_context():
     assert hasattr(idata, "posterior")
     assert hasattr(idata, "optimizer_result")
     assert idata.posterior["mu"].shape == (1, 100)
+
+
+def test_fit_dadvi_deprecated_gradient_backend():
+    pytest.importorskip("jax")
+    from pytensor.link.jax import JAXLinker
+
+    with pm.Model():
+        pm.Normal("mu")
+        with (
+            pytest.warns(FutureWarning, match="`gradient_backend` is deprecated"),
+            mock.patch(f"{fit_dadvi.__module__}.scipy_optimize_funcs_from_loss", wraps=funcs) as f,
+        ):
+            fit_dadvi(gradient_backend="jax", progressbar=False, n_draws=10)
+    assert isinstance(f.call_args.kwargs["compile_kwargs"]["mode"].linker, JAXLinker)
+
+
+def test_fit_dadvi_jax_array_result(monkeypatch):
+    # Under a JAX compile, trust-ncg returns its result as a JAX array at some seeds
+    jnp = pytest.importorskip("jax.numpy")
+
+    def minimize(*args, **kwargs):
+        result = better_optimize.minimize(*args, **kwargs)
+        result.x = jnp.asarray(result.x)
+        return result
+
+    monkeypatch.setattr(f"{fit_dadvi.__module__}.minimize", minimize)
+    with pm.Model():
+        pm.Normal("mu")
+        idata = fit_dadvi(backend="jax", progressbar=False, n_draws=10)
+    assert idata.posterior["mu"].shape == (1, 10)
 
 
 @pytest.mark.parametrize(

@@ -13,19 +13,25 @@
 #   limitations under the License.
 
 
+from unittest import mock
+
 import numpy as np
 import pymc as pm
 import pytest
 
 import pymc_extras as pmx
 
-from pymc_extras.inference.laplace_approx.find_map import GradientBackend
 from pymc_extras.inference.laplace_approx.laplace import (
     fit_laplace,
 )
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore:Numba will use object mode to run MinimizeOp:UserWarning"
+)
+
+# pm.find_MAP reports scipy's precision-loss exit, which trust-ncg hits at tol=1e-20
+ignore_not_converged = pytest.mark.filterwarnings(
+    "ignore:The optimizer did not converge:UserWarning"
 )
 
 
@@ -35,17 +41,19 @@ def rng():
     return np.random.default_rng(seed)
 
 
+@ignore_not_converged
 @pytest.mark.parametrize(
-    "mode, gradient_backend, vectorize_draws",
+    "mode, vectorize_draws, optimize_method",
     [
-        (None, "pytensor", True),
-        (None, "pytensor", False),
-        ("NUMBA", "pytensor", True),
-        ("JAX", "jax", True),
-        ("JAX", "pytensor", True),
+        (None, True, "trust-ncg"),
+        (None, False, "trust-ncg"),
+        ("NUMBA", True, "trust-ncg"),
+        ("JAX", True, "trust-ncg"),
+        # L-BFGS-B's own hess_inv is approximate, so this pins the exact Hessian find_MAP computes
+        (None, True, "L-BFGS-B"),
     ],
 )
-def test_fit_laplace_basic(mode, gradient_backend: GradientBackend, vectorize_draws):
+def test_fit_laplace_basic(mode, vectorize_draws, optimize_method):
     # vectorize_draws only changes how draws are taken after the fit, so one backend covers it
     # Example originates from Bayesian Data Analyses, 3rd Edition
     # By Andrew Gelman, John Carlin, Hal Stern, David Dunson,
@@ -65,11 +73,10 @@ def test_fit_laplace_basic(mode, gradient_backend: GradientBackend, vectorize_dr
 
         idata = pmx.fit(
             method="laplace",
-            optimize_method="trust-ncg",
+            optimize_method=optimize_method,
             draws=draws,
             random_seed=173300,
             compile_kwargs={"mode": mode},
-            gradient_backend=gradient_backend,
             optimizer_kwargs=dict(tol=1e-20),
             vectorize_draws=vectorize_draws,
             progressbar=False,
@@ -89,6 +96,20 @@ def test_fit_laplace_basic(mode, gradient_backend: GradientBackend, vectorize_dr
 
     np.testing.assert_allclose(idata.fit["mean_vector"].values, bda_map, atol=1, rtol=1e-3)
     np.testing.assert_allclose(idata.fit["covariance_matrix"].values, bda_cov, rtol=1e-3, atol=1e-3)
+
+
+def test_fit_laplace_deprecated_kwargs():
+    pytest.importorskip("jax")
+    with pm.Model() as m:
+        mu = pm.Normal("mu")
+        with (
+            pytest.warns(FutureWarning, match="`jitter_rvs` is deprecated"),
+            pytest.warns(FutureWarning, match="`gradient_backend` is deprecated"),
+            mock.patch("pymc.find_MAP", wraps=pm.find_MAP) as find_MAP,
+        ):
+            fit_laplace(jitter_rvs=[mu], gradient_backend="jax", draws=10, progressbar=False)
+    assert find_MAP.call_args.kwargs["backend"] == "jax"
+    assert find_MAP.call_args.kwargs["jitter"]
 
 
 def test_fit_laplace_outside_model_context():
@@ -113,6 +134,7 @@ def test_fit_laplace_outside_model_context():
     assert idata["posterior"]["mu"].shape == (1, 100)
 
 
+@ignore_not_converged
 @pytest.mark.parametrize(
     "include_transformed", [True, False], ids=["include_transformed", "no_transformed"]
 )
@@ -230,7 +252,7 @@ def test_model_with_nonstandard_dimensionality(rng):
         )
 
     with pmx.marginalize(model, [class_idx]):
-        idata = pmx.fit_laplace(progressbar=False)
+        idata = pmx.fit_laplace(progressbar=False, jitter=True, random_seed=1)
 
     # The dirichlet value variable has a funky shape; check that it got a default
     assert "w_simplex___dim_0" in list(idata["unconstrained_posterior"].w_simplex__.coords.keys())
