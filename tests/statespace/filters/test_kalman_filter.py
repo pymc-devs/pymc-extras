@@ -384,6 +384,28 @@ def test_loglike_matches_statsmodels(filter_name, obs_cov, rng):
     assert_allclose(loglike(np.nan_to_num(data, nan=MISSING_FILL)), expected, atol=ATOL, rtol=RTOL)
 
 
+def test_univariate_filter_missing_data_without_jitter(rng):
+    """
+    Without jitter, a missing component has a forecast variance of exactly zero. The univariate
+    filter must skip it without dividing by that zero, in the gradient as well as the forward pass.
+    """
+    data = rng.normal(size=(10, LOGLIKE_TEST_K_ENDOG)).astype(floatX)
+    data[3, 0] = np.nan
+    data[7, :] = np.nan
+
+    a0, P0, c, d, T, Z, R, H, Q = loglike_test_matrices("diagonal")
+    H_diag = pt.vector("H_diag", dtype=floatX)
+
+    def evaluate(filter_class):
+        inputs = [pt.as_tensor_variable(x) for x in [data, a0, P0, c, d, T, Z, R]]
+        outputs = filter_class(cov_jitter=0.0).build_graph(*inputs, pt.diag(H_diag), Q)
+        H_grad = pt.grad(outputs[-1].sum(), H_diag)
+        return pytensor.function([H_diag], [*outputs, H_grad])(np.diag(H))
+
+    for actual, expected in zip(evaluate(UnivariateFilter), evaluate(StandardFilter), strict=True):
+        assert_allclose(actual, expected, atol=ATOL, rtol=RTOL)
+
+
 @pytest.mark.parametrize(("filter_name", "obs_cov"), FILTER_OBS_COV)
 def test_observation_forecasts_match_statsmodels(filter_name, obs_cov, rng):
     """

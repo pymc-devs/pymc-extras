@@ -866,13 +866,13 @@ class UnivariateFilter(BaseFilter):
         PZT = P.dot(Z_row.T)
         F = Z_row.dot(PZT) + sigma_H
 
-        # Set the zero flag for F first, then jitter it to avoid a divide-by-zero NaN later
-        F_zero_flag = pt.or_(pt.eq(F, 0), nan_flag)
-        F = F + self.cov_jitter
-
         # If F is zero (implies y is NAN or another degenerate case), then we want:
         # K = 0, a = a, P = P, ll = 0
-        K = PZT / F * (1 - F_zero_flag)
+        # F becomes one there so that no branch divides by zero, which would make the gradient NaN
+        # even where the switch discards the value.
+        F_zero_flag = pt.or_(pt.eq(F, 0), nan_flag)
+        F = pt.switch(F_zero_flag, 1.0, F + self.cov_jitter)
+        K = pt.switch(F_zero_flag, 0.0, PZT / F)
 
         a_filtered = a + K * v
         P_filtered = P - pt.outer(K, K) * F
