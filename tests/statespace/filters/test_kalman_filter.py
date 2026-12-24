@@ -815,11 +815,6 @@ class TestConvergentFilter:
         out_std, _ = self._forward_and_gradients(self.standard, vals)
         out_conv, _ = self._forward_and_gradients(self.convergent, vals)
 
-        # The tail path only runs once the Riccati recursion converges. Without this the comparison
-        # could pass vacuously, with ConvergentFilter having degenerated into StandardFilter.
-        predicted_covs = out_conv[output_names.index("predicted_covs")]
-        assert_allclose(predicted_covs[-1], predicted_covs[n // 2], atol=ATOL, rtol=RTOL)
-
         assert_results_match(out_std, out_conv, output_names, err_prefix="ConvergentFilter ")
 
     @pytest.mark.parametrize(
@@ -1018,6 +1013,20 @@ def test_filter_builds_and_runs_at_float32(filter_cls, rng):
     for name, value in zip(GRAD_NAMES, results, strict=True):
         assert value.dtype == "float32", f"{name} is {value.dtype}"
         assert np.all(np.isfinite(value)), f"{name} is not finite at float32"
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_convergent_filter_switches_to_the_tail(dtype, rng):
+    """Failing to converge leaves the outputs correct and only costs the speedup, so count the steps
+    taken before the switch."""
+    vals = [np.asarray(v, dtype=dtype) for v in _make_stationary_system(10, 3, 10, 200, rng)]
+
+    with pytensor.config.change_flags(floatX=dtype):
+        inputs = [pt.tensor(dtype=dtype, shape=v.shape) for v in vals]
+        filtered_states, *_ = ConvergentFilter()._pre_convergence_scan(*inputs)
+        n_steps = pytensor.function(inputs, filtered_states.shape[0], on_unused_input="ignore")
+
+    assert n_steps(*vals) < 100
 
 
 def test_convergent_filter_keeps_float32_without_static_shapes():

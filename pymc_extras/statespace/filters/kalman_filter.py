@@ -942,7 +942,8 @@ class ConvergentFilter(StandardFilter):
     tol : float, optional
         Convergence tolerance on the Frobenius norm of ``P_{t+1|t} - P_{t|t-1}`` in the pre-convergence
         scan, relative to the norm of ``P_{t+1|t}`` so that convergence does not depend on the units of
-        the data. The scan stops the first time the ratio drops below ``tol``. Default ``1e-10``.
+        the data. The scan stops the first time the ratio drops below ``tol``. Default 1e-10, or 1e-6
+        if ``pytensor.config.floatX`` is float32, where rounding error keeps the ratio above 1e-10.
     use_joseph_form : bool, optional
         Covariance update form for the pre-convergence steps. See :class:`StandardFilter`.
         Default False.
@@ -958,7 +959,7 @@ class ConvergentFilter(StandardFilter):
         time_varying_names: Iterable[str] = (),
         cov_jitter: float | None = None,
         missing_fill_value: float | None = None,
-        tol: float = 1e-10,
+        tol: float | None = None,
         use_joseph_form: bool = False,
     ):
         super().__init__(
@@ -972,6 +973,8 @@ class ConvergentFilter(StandardFilter):
                 "ConvergentFilter requires time-invariant matrices; got time-varying: "
                 f"{sorted(time_varying_names)}. Use StandardFilter instead."
             )
+        if tol is None:
+            tol = 1e-10 if pytensor.config.floatX.endswith("64") else 1e-6
         self.tol = tol
 
     def _check_data(self, data):
