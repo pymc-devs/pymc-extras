@@ -775,6 +775,10 @@ class TestConvergentFilter:
         cls.convergent_never_converging = cls._compile(ConvergentFilter(tol=0.0))
         cls.standard_joseph = cls._compile(StandardFilter(use_joseph_form=True))
         cls.convergent_joseph = cls._compile(ConvergentFilter(use_joseph_form=True))
+        cls.standard_stationary_P0 = cls._compile_with_stationary_P0(StandardFilter())
+        cls.convergent_stationary_P0 = cls._compile_with_stationary_P0(ConvergentFilter())
+        cls.standard_scaled_loss = cls._compile_with_loss_scaled_by_Q(StandardFilter())
+        cls.convergent_scaled_loss = cls._compile_with_loss_scaled_by_Q(ConvergentFilter())
 
     @staticmethod
     def _compile(kfilter) -> Callable:
@@ -783,6 +787,22 @@ class TestConvergentFilter:
         loss = outputs[-1].sum()
         grads = pt.grad(loss, inputs[1:])
         return pytensor.function(inputs, [*outputs, loss, *grads], on_unused_input="ignore")
+
+    @staticmethod
+    def _compile_with_loss_scaled_by_Q(kfilter) -> Callable:
+        """Like _compile, with the log-likelihood scaled by Q, so its adjoint depends on Q."""
+        inputs, outputs = initialize_filter(kfilter)
+        loss = inputs[-1].sum() * outputs[-1].sum()
+        return pytensor.function(inputs, [loss, *pt.grad(loss, inputs[1:])])
+
+    @staticmethod
+    def _compile_with_stationary_P0(kfilter) -> Callable:
+        """Like _compile, with P0 computed from T, R and Q as in a stationary start."""
+        (data, a0, _, c, d, T, Z, R, H, Q), _ = initialize_filter(kfilter)
+        P0 = pt.linalg.solve_discrete_lyapunov(T, R @ Q @ R.T)
+        loss = kfilter.build_graph(data, a0, P0, c, d, T, Z, R, H, Q)[-1].sum()
+        inputs = [data, a0, c, d, T, Z, R, H, Q]
+        return pytensor.function(inputs, [loss, *pt.grad(loss, inputs[1:])])
 
     @staticmethod
     def _forward_and_gradients(fn, vals):
@@ -829,6 +849,29 @@ class TestConvergentFilter:
         _, grads_conv = self._forward_and_gradients(self.convergent, vals)
 
         assert_results_match(grads_std, grads_conv, GRAD_NAMES, err_prefix="ConvergentFilter ")
+
+    @pytest.mark.parametrize(
+        "m,p,n_shocks,n",
+        [(5, 2, 5, 100), (10, 3, 10, 200)],
+        ids=["small", "medium"],
+    )
+    def test_gradient_with_stationary_P0_matches_standard(self, m, p, n_shocks, n, rng):
+        """With a stationary start, P0 is computed from T, R and Q, so their gradients also flow
+        through P0."""
+        vals = _make_stationary_system(m, p, n_shocks, n, rng)
+        del vals[2]  # P0
+        grads_std = self.standard_stationary_P0(*vals)
+        grads_conv = self.convergent_stationary_P0(*vals)
+        names = [name for name in GRAD_NAMES if name != "d_P0"]
+        assert_results_match(grads_std, grads_conv, names, err_prefix="stationary P0: ")
+
+    def test_gradient_with_parameter_dependent_adjoint_matches_standard(self, rng):
+        """When the loss scales the log-likelihood by a parameter, the adjoint on the
+        log-likelihood depends on that parameter, which must not change the filter's gradient."""
+        vals = _make_stationary_system(5, 2, 5, 100, rng)
+        grads_std = self.standard_scaled_loss(*vals)
+        grads_conv = self.convergent_scaled_loss(*vals)
+        assert_results_match(grads_std, grads_conv, GRAD_NAMES, err_prefix="scaled loss: ")
 
     def test_asserts_nan_symbolic_data(self, rng):
         """For fully symbolic data, NaN should be caught by a runtime Assert op."""
