@@ -1049,12 +1049,11 @@ class ConvergentFilter(StandardFilter):
         mvn_constant = pt.as_tensor(dim_of(Z, -2)).astype(data.dtype) * MVN_CONST
 
         # Tail constants from P*, hoisted so the tail scan body carries no Cholesky or solve.
-        F_star = Z @ P_star @ Z.mT + stabilize(H, self.cov_jitter)
+        PZT_star = P_star @ Z.mT
+        F_star = Z @ PZT_star + stabilize(H, self.cov_jitter)
         F_chol_star = pt.linalg.cholesky(F_star, lower=True)
         logdet_F_star = 2 * pt.log(pt.diag(F_chol_star)).sum()
-        K_star = pt.linalg.solve(
-            F_star.mT, (P_star @ Z.mT).mT, assume_a="pos", check_finite=False
-        ).mT
+        K_star = pt.linalg.cho_solve((F_chol_star, True), PZT_star.mT).mT
         I_KZ_star = pt.eye(dim_of(P_star, -1)) - K_star @ Z
         P_filt_star = quad_form_sym(I_KZ_star, P_star) + quad_form_sym(K_star, H)
 
