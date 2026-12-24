@@ -9,6 +9,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from pymc_extras.statespace.filters import (
+    ConvergentFilter,
     DisturbanceSmoother,
     RTSSmoother,
     SquareRootFilter,
@@ -678,15 +679,6 @@ def test_kalman_filter_jax(filter):
         assert_allclose(jax_res, pt_res, atol=ATOL, rtol=RTOL, err_msg=f"{name} failed!")
 
 
-# -------------------- ConvergentFilter --------------------
-# Tests comparing ConvergentFilter outputs and gradients to StandardFilter.
-# ConvergentFilter requires stationary parameters and no missing data, so it
-# can't join the shared parametrized suite above.
-
-
-from pymc_extras.statespace.filters import ConvergentFilter
-
-
 def _make_stationary_system(m, p, n_shocks, n, rng):
     """Build a valid stable stationary system for ConvergentFilter testing."""
     T_np = rng.standard_normal((m, m)) * 0.3
@@ -725,8 +717,7 @@ def _make_stationary_system(m, p, n_shocks, n, rng):
 GRAD_NAMES = ["loss", "d_a0", "d_P0", "d_c", "d_d", "d_T", "d_Z", "d_R", "d_H", "d_Q"]
 
 # Gradients of parameters that are themselves symmetric matrices are only determined up to their
-# symmetric part, so the analytic and autodiff versions can differ in the antisymmetric half without
-# actually disagreeing.
+# symmetric part, so two filters can differ in the antisymmetric half without actually disagreeing.
 SYMMETRIC_GRADS = {"d_P0", "d_H", "d_Q"}
 
 
@@ -766,7 +757,11 @@ N_FORWARD_OUTPUTS = len(output_names)
 
 
 class TestConvergentFilter:
-    """Compare ConvergentFilter with StandardFilter through one compiled function per filter."""
+    """Compare ConvergentFilter with StandardFilter.
+
+    ConvergentFilter rejects missing data and time-varying matrices, so it cannot join the shared
+    parametrized tests above.
+    """
 
     @classmethod
     def setup_class(cls):
@@ -777,23 +772,14 @@ class TestConvergentFilter:
         cls.convergent_joseph = cls._compile(ConvergentFilter(use_joseph_form=True))
         cls.standard_stationary_P0 = cls._compile_with_stationary_P0(StandardFilter())
         cls.convergent_stationary_P0 = cls._compile_with_stationary_P0(ConvergentFilter())
-        cls.standard_scaled_loss = cls._compile_with_loss_scaled_by_Q(StandardFilter())
-        cls.convergent_scaled_loss = cls._compile_with_loss_scaled_by_Q(ConvergentFilter())
 
     @staticmethod
-    def _compile(kfilter) -> Callable:
+    def _compile(kfilter, loss_fn=lambda inputs, outputs: outputs[-1].sum()) -> Callable:
         """Compile with unknown shapes, returning every forward output, the loss, and its gradients."""
         inputs, outputs = initialize_filter(kfilter)
-        loss = outputs[-1].sum()
+        loss = loss_fn(inputs, outputs)
         grads = pt.grad(loss, inputs[1:])
         return pytensor.function(inputs, [*outputs, loss, *grads], on_unused_input="ignore")
-
-    @staticmethod
-    def _compile_with_loss_scaled_by_Q(kfilter) -> Callable:
-        """Like _compile, with the log-likelihood scaled by Q, so its adjoint depends on Q."""
-        inputs, outputs = initialize_filter(kfilter)
-        loss = inputs[-1].sum() * outputs[-1].sum()
-        return pytensor.function(inputs, [loss, *pt.grad(loss, inputs[1:])])
 
     @staticmethod
     def _compile_with_stationary_P0(kfilter) -> Callable:
@@ -829,11 +815,6 @@ class TestConvergentFilter:
         out_std, _ = self._forward_and_gradients(self.standard, vals)
         out_conv, _ = self._forward_and_gradients(self.convergent, vals)
 
-        # The tail path only runs once the Riccati recursion converges. Without this the comparison
-        # could pass vacuously, with ConvergentFilter having degenerated into StandardFilter.
-        predicted_covs = out_conv[output_names.index("predicted_covs")]
-        assert_allclose(predicted_covs[-1], predicted_covs[n // 2], atol=ATOL, rtol=RTOL)
-
         assert_results_match(out_std, out_conv, output_names, err_prefix="ConvergentFilter ")
 
     @pytest.mark.parametrize(
@@ -842,8 +823,7 @@ class TestConvergentFilter:
         ids=["small", "medium"],
     )
     def test_gradient_matches_standard(self, m, p, n_shocks, n, rng):
-        """ConvergentFilter's analytic gradients should match StandardFilter's autodiff gradients
-        for every model parameter."""
+        """ConvergentFilter's gradients should match StandardFilter's for every model parameter."""
         vals = _make_stationary_system(m, p, n_shocks, n, rng)
         _, grads_std = self._forward_and_gradients(self.standard, vals)
         _, grads_conv = self._forward_and_gradients(self.convergent, vals)
@@ -865,13 +845,42 @@ class TestConvergentFilter:
         names = [name for name in GRAD_NAMES if name != "d_P0"]
         assert_results_match(grads_std, grads_conv, names, err_prefix="stationary P0: ")
 
-    def test_gradient_with_parameter_dependent_adjoint_matches_standard(self, rng):
-        """When the loss scales the log-likelihood by a parameter, the adjoint on the
-        log-likelihood depends on that parameter, which must not change the filter's gradient."""
+    @pytest.mark.parametrize(
+        "loss_fn",
+        [
+            lambda inputs, outputs: pt.set_subtensor(outputs[-1][:10], 0.0).sum(),
+            lambda inputs, outputs: inputs[-1].sum() * outputs[-1].sum(),
+            lambda inputs, outputs: sum(
+                (output**2).sum()
+                for name, output in zip(output_names, outputs, strict=True)
+                if not name.startswith("smoothed")
+            ),
+        ],
+        ids=["loglikelihood_burn", "scaled_by_Q", "all_filter_outputs"],
+    )
+    def test_gradient_of_other_losses_matches_standard(self, loss_fn, rng):
         vals = _make_stationary_system(5, 2, 5, 100, rng)
-        grads_std = self.standard_scaled_loss(*vals)
-        grads_conv = self.convergent_scaled_loss(*vals)
-        assert_results_match(grads_std, grads_conv, GRAD_NAMES, err_prefix="scaled loss: ")
+        _, grads_std = self._forward_and_gradients(self._compile(StandardFilter(), loss_fn), vals)
+        _, grads_conv = self._forward_and_gradients(
+            self._compile(ConvergentFilter(), loss_fn), vals
+        )
+
+        assert_results_match(grads_std, grads_conv, GRAD_NAMES)
+
+    def test_gradient_with_one_variable_as_two_inputs_matches_standard(self, rng):
+        """The gradient of a variable used as both a0 and c is the sum over the two roles."""
+
+        def compile_with_a0_as_c(kfilter):
+            (data, a0, P0, _, d, T, Z, R, H, Q), _ = initialize_filter(kfilter)
+            loss = kfilter.build_graph(data, a0, P0, a0, d, T, Z, R, H, Q)[-1].sum()
+            return pytensor.function([data, a0, P0, d, T, Z, R, H, Q], [loss, pt.grad(loss, a0)])
+
+        vals = _make_stationary_system(5, 2, 5, 100, rng)
+        del vals[3]  # c
+        results_std = compile_with_a0_as_c(StandardFilter())(*vals)
+        results_conv = compile_with_a0_as_c(ConvergentFilter())(*vals)
+
+        assert_results_match(results_std, results_conv, ["loss", "d_a0"])
 
     def test_asserts_nan_symbolic_data(self, rng):
         """For fully symbolic data, NaN should be caught by a runtime Assert op."""
@@ -884,9 +893,8 @@ class TestConvergentFilter:
             self.convergent(*vals)
 
     def test_singular_H_gradient_matches_standard(self, rng):
-        """A measurement-error-free model has singular H. The tail backward routes its one
-        H-coupled term through F^{-1}, so every gradient -- d_H included -- matches StandardFilter
-        even when H is singular."""
+        """A measurement-error-free model has singular H. Every gradient, d_H included, must
+        still match StandardFilter."""
         m, p, n_shocks, n = 4, 3, 4, 120
         vals = _make_stationary_system(m, p, n_shocks, n, rng)
         # Perfectly observe one series: zero its measurement-noise row and column.
@@ -908,7 +916,17 @@ class TestConvergentFilter:
         for std, conv in zip(out_std, out_conv, strict=True):
             assert_allclose(np.asarray(conv), np.asarray(std), atol=ATOL, rtol=RTOL)
 
-    def test_k_equals_n_gradient_matches_standard(self, rng):
+    def test_convergence_does_not_depend_on_data_units(self, rng):
+        """At this scale the covariances are near 1e-6, where a step that is small in absolute
+        terms is still far from the fixed point."""
+        scale = 1e-3
+        data, a0, P0, c, d, T, Z, R, H, Q = _make_local_level_system(250, rng)
+        vals = [data * scale, a0, P0 * scale**2, c, d, T, Z, R, H * scale**2, Q * scale**2]
+
+        for std, conv in zip(self.standard(*vals), self.convergent(*vals), strict=True):
+            assert_allclose(conv, std, atol=ATOL, rtol=RTOL)
+
+    def test_never_converging_gradient_matches_standard(self, rng):
         """With tol=0 the until clause never fires, so the Riccati never converges. The split is
         then capped at n-1 (a one-step tail -- a single tail step is exactly the Kalman step), and
         the gradient of this degenerate no-convergence case must still match StandardFilter."""
@@ -921,17 +939,7 @@ class TestConvergentFilter:
 
 
 def test_convergent_filter_rejects_time_varying_params():
-    """Declaring any matrix time-varying should raise ValueError at build time."""
-    data = pt.matrix("data")
-    a0 = pt.vector("a0")
-    P0 = pt.matrix("P0")
-    c = pt.vector("c")
-    d = pt.vector("d")
-    T = pt.matrix("T")
-    Z = pt.matrix("Z")
-    R = pt.matrix("R")
-    H = pt.matrix("H")
-    Q = pt.matrix("Q")
+    """Declaring any matrix time-varying should raise ValueError at construction."""
     with pytest.raises(ValueError, match=r"time-invariant.*\['transition'\]"):
         ConvergentFilter(time_varying_names=["transition"])
 
@@ -972,6 +980,20 @@ def test_convergent_filter_rejects_missing_fill_sentinel(rng):
         )
 
 
+def test_convergent_filter_rejects_missing_data_swapped_in_after_build(rng):
+    """Shared data that was complete at build time can be replaced with data that is not."""
+    data_np, *matrices = _make_stationary_system(3, 2, 3, 30, rng)
+    shared_data = pytensor.shared(data_np, name="data")
+    *_, ll_obs = ConvergentFilter().build_graph(shared_data, *map(pt.as_tensor_variable, matrices))
+    loglike = pytensor.function([], ll_obs.sum())
+    assert np.isfinite(loglike())
+
+    data_np[5, 0] = MISSING_FILL
+    shared_data.set_value(data_np)
+    with pytest.raises(AssertionError, match="missing data"):
+        loglike()
+
+
 @pytest.mark.parametrize(
     "filter_cls", [ConvergentFilter, StandardFilter, SquareRootFilter, UnivariateFilter]
 )
@@ -1003,7 +1025,22 @@ def test_filter_builds_and_runs_at_float32(filter_cls, rng):
 
     results = fn(*[np.asarray(v, dtype=dtype) for v in vals])
     for name, value in zip(GRAD_NAMES, results, strict=True):
+        assert value.dtype == "float32", f"{name} is {value.dtype}"
         assert np.all(np.isfinite(value)), f"{name} is not finite at float32"
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_convergent_filter_switches_to_the_tail(dtype, rng):
+    """Failing to converge leaves the outputs correct and only costs the speedup, so count the steps
+    taken before the switch."""
+    vals = [np.asarray(v, dtype=dtype) for v in _make_stationary_system(10, 3, 10, 200, rng)]
+
+    with pytensor.config.change_flags(floatX=dtype):
+        inputs = [pt.tensor(dtype=dtype, shape=v.shape) for v in vals]
+        filtered_states, *_ = ConvergentFilter()._pre_convergence_scan(*inputs)
+        n_steps = pytensor.function(inputs, filtered_states.shape[0], on_unused_input="ignore")
+
+    assert n_steps(*vals) < 100
 
 
 def test_convergent_filter_keeps_float32_without_static_shapes():

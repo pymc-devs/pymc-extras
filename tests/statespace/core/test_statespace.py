@@ -361,6 +361,29 @@ def test_rebuild_updates_data():
 
 
 @pytest.mark.filterwarnings("ignore:No time index found on the supplied data")
+@pytest.mark.filterwarnings("ignore::pymc.exceptions.ImputationWarning")
+def test_rebuild_convergent_filter_with_missing_data_raises():
+    ss_mod = st.LevelTrend(name="trend", order=1, innovations_order=1).build(
+        verbose=False, filter_type="convergent"
+    )
+    data = np.arange(10, dtype=floatX)[:, None]
+
+    with pm.Model(coords=ss_mod.coords) as mod:
+        pm.Normal("initial_trend", dims=["state_trend"])
+        pm.Deterministic("P0", pt.eye(1, dtype=floatX), dims=["state", "state_aux"])
+        pm.Exponential("sigma_trend", 1, dims=["shock_trend"])
+        ss_mod.build_statespace_graph(data)
+
+        data_with_missing = data.copy()
+        data_with_missing[3] = np.nan
+        with pytest.raises(ValueError, match="convergent"):
+            ss_mod.build_statespace_graph(data_with_missing)
+
+    # The rejected data must not have been written into the model.
+    assert_allclose(mod["data"].get_value(), data)
+
+
+@pytest.mark.filterwarnings("ignore:No time index found on the supplied data")
 def test_rebuild_with_a_different_specification_raises():
     """Re-entry must not let a changed model specification inherit the graph already built."""
     built = st.LevelTrend(name="trend", order=1, innovations_order=1).build(verbose=False)
@@ -730,6 +753,29 @@ def test_loglikelihood_burn_falls_back_to_the_filter(make_model):
 
     assert isinstance(pymc_model["obs"].owner.op, KalmanFilterRV)
     assert pymc_model["loglikelihood_burn"].get_value() == 5
+
+
+@pytest.mark.filterwarnings("ignore:No time index found on the supplied data")
+def test_convergent_filter_matches_standard_in_a_pymc_model(rng):
+    """The parameters reach the likelihood through P0 as well as the system matrices, and the burn
+    leaves the per-step terms unequally weighted."""
+    data = rng.normal(size=(60, 1)).astype(floatX)
+
+    def logp_and_dlogp(filter_type):
+        ss_mod = BayesianSARIMAX(order=(1, 0, 1), filter_type=filter_type, verbose=False)
+        with pm.Model(coords=ss_mod.coords) as mod:
+            pm.Normal("ar_params", 0.3, 0.1, dims=["lag_ar"])
+            pm.Normal("ma_params", 0.3, 0.1, dims=["lag_ma"])
+            pm.HalfNormal("sigma_state")
+            ss_mod.build_statespace_graph(data, loglikelihood_burn=10)
+
+        return mod.compile_fn([mod.logp(), mod.dlogp()])(mod.initial_point())
+
+    logp, dlogp = logp_and_dlogp("standard")
+    convergent_logp, convergent_dlogp = logp_and_dlogp("convergent")
+
+    assert_allclose(convergent_logp, logp)
+    assert_allclose(convergent_dlogp, dlogp, rtol=1e-6)
 
 
 def test_compiled_logp_follows_the_rebuilt_burn_and_rejects_invalid_ones(ss_mod):
