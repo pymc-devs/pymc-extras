@@ -980,6 +980,20 @@ def test_convergent_filter_rejects_missing_fill_sentinel(rng):
         )
 
 
+def test_convergent_filter_rejects_missing_data_swapped_in_after_build(rng):
+    """Shared data that was complete at build time can be replaced with data that is not."""
+    data_np, *matrices = _make_stationary_system(3, 2, 3, 30, rng)
+    shared_data = pytensor.shared(data_np, name="data")
+    *_, ll_obs = ConvergentFilter().build_graph(shared_data, *map(pt.as_tensor_variable, matrices))
+    loglike = pytensor.function([], ll_obs.sum())
+    assert np.isfinite(loglike())
+
+    data_np[5, 0] = MISSING_FILL
+    shared_data.set_value(data_np)
+    with pytest.raises(AssertionError, match="missing data"):
+        loglike()
+
+
 @pytest.mark.parametrize(
     "filter_cls", [ConvergentFilter, StandardFilter, SquareRootFilter, UnivariateFilter]
 )

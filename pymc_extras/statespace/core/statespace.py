@@ -1217,8 +1217,8 @@ class PyMCStateSpace:
 
         Re-entry repoints an existing graph at new data rather than rebuilding it, so a model
         whose likelihood was chosen against complete data keeps that likelihood however the data
-        changes. Only the Kalman filter marginalizes missing observations; anything else would
-        score the fill sentinel as if it were real.
+        changes. The Kalman filters marginalize missing observations, except for the convergent
+        filter. Any other likelihood would score the fill sentinel as if it were real.
 
         Parameters
         ----------
@@ -1227,6 +1227,12 @@ class PyMCStateSpace:
         """
         if not missing.any():
             return
+
+        if self.filter_type == "convergent":
+            raise ValueError(
+                'The new observed data has missing values, which filter_type = "convergent" does not '
+                'support. Use filter_type = "standard" and build into a fresh pm.Model.'
+            )
 
         likelihood = modelcontext(None)[OBSERVED_LIKELIHOOD_NAME]
         if isinstance(likelihood.owner.op, KalmanFilterRV):

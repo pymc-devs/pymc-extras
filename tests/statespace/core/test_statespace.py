@@ -361,6 +361,29 @@ def test_rebuild_updates_data():
 
 
 @pytest.mark.filterwarnings("ignore:No time index found on the supplied data")
+@pytest.mark.filterwarnings("ignore::pymc.exceptions.ImputationWarning")
+def test_rebuild_convergent_filter_with_missing_data_raises():
+    ss_mod = st.LevelTrend(name="trend", order=1, innovations_order=1).build(
+        verbose=False, filter_type="convergent"
+    )
+    data = np.arange(10, dtype=floatX)[:, None]
+
+    with pm.Model(coords=ss_mod.coords) as mod:
+        pm.Normal("initial_trend", dims=["state_trend"])
+        pm.Deterministic("P0", pt.eye(1, dtype=floatX), dims=["state", "state_aux"])
+        pm.Exponential("sigma_trend", 1, dims=["shock_trend"])
+        ss_mod.build_statespace_graph(data)
+
+        data_with_missing = data.copy()
+        data_with_missing[3] = np.nan
+        with pytest.raises(ValueError, match="convergent"):
+            ss_mod.build_statespace_graph(data_with_missing)
+
+    # The rejected data must not have been written into the model.
+    assert_allclose(mod["data"].get_value(), data)
+
+
+@pytest.mark.filterwarnings("ignore:No time index found on the supplied data")
 def test_rebuild_with_a_different_specification_raises():
     """Re-entry must not let a changed model specification inherit the graph already built."""
     built = st.LevelTrend(name="trend", order=1, innovations_order=1).build(verbose=False)

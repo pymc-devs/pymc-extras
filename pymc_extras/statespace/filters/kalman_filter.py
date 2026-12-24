@@ -921,7 +921,7 @@ class ConvergentFilter(StandardFilter):
       ``K_star``, ``F_star``, ``log det F_star``. No per-step Cholesky; loss is ``log det F_star + v_t^T F_star^{-1} v_t``
       evaluated via a pre-computed Cholesky of ``F_star`` and a per-step triangular solve.
 
-    Constraints (validated at graph build time):
+    Constraints:
 
     - All model matrices (``c, d, T, Z, R, H, Q``) must be time-invariant. Time-varying inputs raise
       :class:`ValueError`: a constant steady-state gain only exists when the system matrices are
@@ -932,8 +932,9 @@ class ConvergentFilter(StandardFilter):
     - ``data`` must contain no missing values. A masked observation changes the effective ``Z_t`` (and
       so ``K_t`` and ``F_t``), breaking the cached-``K_star`` assumption. The statespace core replaces
       ``NaN`` with ``missing_fill_value`` before the filter runs, so both ``NaN`` and that sentinel are
-      rejected. For :class:`SharedVariable` or :class:`TensorConstant` data the check runs at build
-      time; fully symbolic data gets an :class:`~pytensor.raise_op.Assert` that fires at runtime.
+      rejected. :class:`SharedVariable` and :class:`TensorConstant` data are checked at build time.
+      Anything but a constant can change afterwards, so it also gets an
+      :class:`~pytensor.raise_op.Assert` that fires at runtime.
 
     Measurement-error-free models (singular or zero ``H``) are fully supported, gradients included.
 
@@ -982,13 +983,15 @@ class ConvergentFilter(StandardFilter):
 
         The statespace core replaces NaN with ``missing_fill_value`` before the filter runs, so the
         sentinel must be rejected alongside NaN. Concrete data (shared/constant) is checked at build
-        time; fully symbolic data gets a runtime :class:`~pytensor.raise_op.Assert`.
+        time. Shared data can be replaced after the build, so it gets the same runtime
+        :class:`~pytensor.raise_op.Assert` as fully symbolic data.
         """
         sentinel = self.missing_fill_value
         if isinstance(data, SharedVariable | TensorConstant):
             arr = data.get_value() if isinstance(data, SharedVariable) else data.data
             if np.isnan(arr).any() or (arr == sentinel).any():
                 raise ValueError(self._MISSING_DATA_MSG)
+        if isinstance(data, TensorConstant):
             return data
         missing = missing_mask(data, sentinel)
         return Assert(self._MISSING_DATA_MSG)(data, pt.all(pt.bitwise_not(missing)))
