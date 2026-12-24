@@ -921,6 +921,16 @@ class TestConvergentFilter:
         for std, conv in zip(out_std, out_conv, strict=True):
             assert_allclose(np.asarray(conv), np.asarray(std), atol=ATOL, rtol=RTOL)
 
+    def test_convergence_does_not_depend_on_data_units(self, rng):
+        """At this scale the covariances are near 1e-6, where a step that is small in absolute
+        terms is still far from the fixed point."""
+        scale = 1e-3
+        data, a0, P0, c, d, T, Z, R, H, Q = _make_local_level_system(250, rng)
+        vals = [data * scale, a0, P0 * scale**2, c, d, T, Z, R, H * scale**2, Q * scale**2]
+
+        for std, conv in zip(self.standard(*vals), self.convergent(*vals), strict=True):
+            assert_allclose(conv, std, atol=ATOL, rtol=RTOL)
+
     def test_never_converging_gradient_matches_standard(self, rng):
         """With tol=0 the until clause never fires, so the Riccati never converges. The split is
         then capped at n-1 (a one-step tail -- a single tail step is exactly the Kalman step), and

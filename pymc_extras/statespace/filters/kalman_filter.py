@@ -941,7 +941,8 @@ class ConvergentFilter(StandardFilter):
     ----------
     tol : float, optional
         Convergence tolerance on the Frobenius norm of ``P_{t+1|t} - P_{t|t-1}`` in the pre-convergence
-        scan. The scan stops the first time this drops below ``tol``. Default ``1e-10``.
+        scan, relative to the norm of ``P_{t+1|t}`` so that convergence does not depend on the units of
+        the data. The scan stops the first time the ratio drops below ``tol``. Default ``1e-10``.
     use_joseph_form : bool, optional
         Covariance update form for the pre-convergence steps. See :class:`StandardFilter`.
         Default False.
@@ -1001,7 +1002,7 @@ class ConvergentFilter(StandardFilter):
             a_filt, a_hat, P_filt, P_hat, ll = self._kalman_step(y, a_prev, P_prev, *params)
 
             step_norm = pt.sqrt(((P_hat - P_prev) ** 2).sum())
-            converged = step_norm < self.tol
+            converged = step_norm < self.tol * pt.sqrt((P_hat**2).sum())
 
             return (a_filt, a_hat, P_filt, P_hat, ll), until(converged)
 
@@ -1019,7 +1020,7 @@ class ConvergentFilter(StandardFilter):
         Run the two-phase forward pass.
 
         Phase 1 stops a standard Kalman scan once the Riccati recursion converges
-        (``||P_{t+1|t} - P_{t|t-1}||_F < tol``), fixing the DARE estimate ``P_star``
+        (``||P_{t+1|t} - P_{t|t-1}||_F < tol * ||P_{t+1|t}||_F``), fixing the DARE estimate ``P_star``
         at step ``k``. Phase 2 reuses the constants derived from ``P_star`` in a cheaper scan whose step
         is one triangular solve against ``F_chol_star`` plus two matvecs.
 
