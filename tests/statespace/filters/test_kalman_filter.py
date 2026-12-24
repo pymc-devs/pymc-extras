@@ -9,6 +9,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from pymc_extras.statespace.filters import (
+    ConvergentFilter,
     DisturbanceSmoother,
     RTSSmoother,
     SquareRootFilter,
@@ -678,15 +679,6 @@ def test_kalman_filter_jax(filter):
         assert_allclose(jax_res, pt_res, atol=ATOL, rtol=RTOL, err_msg=f"{name} failed!")
 
 
-# -------------------- ConvergentFilter --------------------
-# Tests comparing ConvergentFilter outputs and gradients to StandardFilter.
-# ConvergentFilter requires stationary parameters and no missing data, so it
-# can't join the shared parametrized suite above.
-
-
-from pymc_extras.statespace.filters import ConvergentFilter
-
-
 def _make_stationary_system(m, p, n_shocks, n, rng):
     """Build a valid stable stationary system for ConvergentFilter testing."""
     T_np = rng.standard_normal((m, m)) * 0.3
@@ -766,7 +758,11 @@ N_FORWARD_OUTPUTS = len(output_names)
 
 
 class TestConvergentFilter:
-    """Compare ConvergentFilter with StandardFilter through one compiled function per filter."""
+    """Compare ConvergentFilter with StandardFilter.
+
+    ConvergentFilter rejects missing data and time-varying matrices, so it cannot join the shared
+    parametrized tests above.
+    """
 
     @classmethod
     def setup_class(cls):
@@ -908,7 +904,7 @@ class TestConvergentFilter:
         for std, conv in zip(out_std, out_conv, strict=True):
             assert_allclose(np.asarray(conv), np.asarray(std), atol=ATOL, rtol=RTOL)
 
-    def test_k_equals_n_gradient_matches_standard(self, rng):
+    def test_never_converging_gradient_matches_standard(self, rng):
         """With tol=0 the until clause never fires, so the Riccati never converges. The split is
         then capped at n-1 (a one-step tail -- a single tail step is exactly the Kalman step), and
         the gradient of this degenerate no-convergence case must still match StandardFilter."""
@@ -921,17 +917,7 @@ class TestConvergentFilter:
 
 
 def test_convergent_filter_rejects_time_varying_params():
-    """Declaring any matrix time-varying should raise ValueError at build time."""
-    data = pt.matrix("data")
-    a0 = pt.vector("a0")
-    P0 = pt.matrix("P0")
-    c = pt.vector("c")
-    d = pt.vector("d")
-    T = pt.matrix("T")
-    Z = pt.matrix("Z")
-    R = pt.matrix("R")
-    H = pt.matrix("H")
-    Q = pt.matrix("Q")
+    """Declaring any matrix time-varying should raise ValueError at construction."""
     with pytest.raises(ValueError, match=r"time-invariant.*\['transition'\]"):
         ConvergentFilter(time_varying_names=["transition"])
 
