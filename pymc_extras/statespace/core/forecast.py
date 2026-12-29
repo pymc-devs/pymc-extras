@@ -494,18 +494,19 @@ def _build_forecast_model(
             "P0_slice", cov_frozen[t0_idx], dims=cov_dims[1:] if cov_dims is not None else None
         )
 
-        # Build for the full timeline (training + forecast) so that time-varying matrices
-        # continue at the correct phase, then slice to keep only the forecast portion.
-        n_train = len(time_index)
-        n_total = n_train + len(forecast_index)
+        # Build from the first training period to the end of the forecast, leaving out training
+        # periods after t0, so that time-varying matrices continue from t0 at the correct phase.
+        # The slice below then drops the periods before t0.
+        n_history = t0_idx + 1
+        n_total = n_history + len(forecast_index)
 
         full_matrices = ss_mod._insert_constant_timestep(unpinned_matrices, n_total)
         _, _, *forecast_matrices = full_matrices
 
         # For exogenous-data-driven matrices the time dimension comes from the
         # data shared variable, not from the n_timesteps symbolic.  Replace the
-        # shared variables with concatenated training + scenario tensors so the
-        # [n_train:] slice below yields the correct forecast portion.
+        # shared variables with training data up to t0 concatenated with the scenario, so
+        # the [t0_idx:] slice below yields period t0 followed by the forecast periods.
         # TODO: Is there a way to handle this in a fully symbolic way, without having to
         #  run the full scan on training data to get the system's state at the start date?
         if scenario is not None and ss_mod._needs_exog_data:
@@ -520,7 +521,7 @@ def _build_forecast_model(
                     if isinstance(forecast_data, pd.DataFrame)
                     else np.asarray(forecast_data)
                 )
-                combined = np.concatenate([train_val, fc_val], axis=0)
+                combined = np.concatenate([train_val[:n_history], fc_val], axis=0)
                 exog_replace[forecast_model[name]] = pt.as_tensor_variable(combined, name=name)
             if exog_replace:
                 forecast_matrices = graph_replace(
@@ -530,9 +531,9 @@ def _build_forecast_model(
         forecast_names = MATRIX_NAMES[2:]  # c, d, T, Z, R, H, Q
         time_varying_names = ss_mod.ssm.time_varying_names
         # Start one step early: the transition into the first forecast period uses the
-        # matrices of the last training period, and its observation is discarded.
+        # matrices of period t0, and its observation is discarded.
         forecast_matrices = [
-            m[n_train - 1 :] if SHORT_NAME_TO_LONG[name] in time_varying_names else m
+            m[t0_idx:] if SHORT_NAME_TO_LONG[name] in time_varying_names else m
             for m, name in zip(forecast_matrices, forecast_names)
         ]
 

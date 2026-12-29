@@ -527,6 +527,77 @@ def test_forecast_aligns_scenario_columns_by_name(rng):
     )
 
 
+@pytest.mark.parametrize(
+    "ss_mod, params",
+    [
+        (
+            BayesianVARMAX(
+                order=(1, 0),
+                endog_names=["y1", "y2"],
+                exog_state_names=["x"],
+                trend="ct",
+                verbose=False,
+            ),
+            {
+                "x0": np.zeros(2),
+                "P0": np.eye(2),
+                "trend_params": [[0.0, 1.0], [0.0, -1.0]],
+                "ar_params": np.full((2, 1, 2), 0.2),
+                "state_cov": np.eye(2),
+                "beta_exog": [[1.0], [2.0]],
+            },
+        ),
+        (
+            (
+                st.TimeSeasonality(season_length=4, duration=3, innovations=False, name="season")
+                + st.MeasurementError(name="error")
+            ).build(verbose=False),
+            {"P0": np.eye(3), "params_season": [3.0, -1.0, 2.0], "sigma_error": 0.1},
+        ),
+    ],
+    ids=["trend_and_exog", "seasonal_transition"],
+)
+def test_forecast_from_inside_sample_matches_truncated_fit(ss_mod, params, rng):
+    """Filtered states at the start use no later data, so dropping that data changes nothing."""
+    # The seasonal transition repeats every 3 periods, so the start must not be a multiple of 3
+    # periods before the last observation, where matrices from the wrong period would still agree.
+    n_obs, start, periods = 20, 8, 4
+    index = pd.date_range("2020-01-01", periods=n_obs, freq="D")
+    data = pd.DataFrame(
+        rng.normal(size=(n_obs, ss_mod.k_endog)), index=index, columns=ss_mod.observed_states
+    )
+    exog = {name: rng.normal(size=(n_obs, 1)) for name in ss_mod.data_names}
+    scenario = {name: rng.normal(size=(periods, 1)) for name in ss_mod.data_names}
+
+    def forecast_after_fitting(n_fit):
+        with pm.Model(coords=ss_mod.coords):
+            for name, value in exog.items():
+                pm.Data(name, value[:n_fit], dims=ss_mod.data_info[name]["dims"])
+            for name, value in params.items():
+                pm.Deterministic(
+                    name,
+                    pt.as_tensor(np.asarray(value, dtype=floatX)),
+                    dims=ss_mod.param_dims.get(name),
+                )
+            ss_mod.build_statespace_graph(data.iloc[:n_fit])
+            idata = pm.sample_prior_predictive(draws=1, random_seed=0)
+
+        return ss_mod.forecast(
+            idata,
+            start=index[start],
+            periods=periods,
+            scenario=dict(scenario),
+            filter_output="filtered",
+            group="prior",
+            random_seed=0,
+            verbose=False,
+        )
+
+    xr.testing.assert_allclose(
+        forecast_after_fitting(n_fit=n_obs), forecast_after_fitting(n_fit=start + 1)
+    )
+
+
 @pytest.mark.filterwarnings("ignore:No time index found on the supplied data.")
 @pytest.mark.parametrize("verbose", [True, False], ids=["verbose", "quiet"])
 def test_forecast_defaults_start_regardless_of_verbosity(
