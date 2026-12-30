@@ -107,9 +107,9 @@ class PytensorRepresentation:
 
         The time dim must always be the **leftmost** axis of a time-varying matrix. The
         Kalman filter scan iterates over axis 0, ``pm.Deterministic`` registration prepends
-        a ``TIME_DIM`` coord to the dim list, and forecast slicing reads ``matrix[n_train:]``
-        — all of these assume the time axis sits in front of the core dims. Optional batch
-        dims may sit even further left (``(*batch, time, *core)``).
+        a ``TIME_DIM`` coord to the dim list, and forecasting slices axis 0 —
+        all of these assume the time axis sits in front of the core dims. Optional batch dims
+        may sit even further left (``(*batch, time, *core)``).
 
     Examples
     --------
