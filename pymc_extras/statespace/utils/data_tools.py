@@ -62,6 +62,29 @@ def _validate_data_shape(data_shape, n_obs, obs_coords=None, check_col_names=Fal
             )
 
 
+def reorder_columns_to_match_states(data, state_names):
+    """
+    Put the columns of a DataFrame in the order of the model's observed states.
+
+    Parameters
+    ----------
+    data : pytensor tensor, numpy array, or pandas DataFrame or Series
+        Observed data.
+    state_names : sequence of str
+        Names of the observed states, in the order the model expects.
+
+    Returns
+    -------
+    data : pytensor tensor, numpy array, or pandas DataFrame or Series
+        ``data`` with its columns reordered if it is a DataFrame whose columns are exactly the
+        observed states, and unchanged otherwise.
+    """
+    if isinstance(data, pd.DataFrame) and set(data.columns) == set(state_names):
+        return data[list(state_names)]
+
+    return data
+
+
 def preprocess_tensor_data(data, n_obs, obs_coords=None):
     data_shape = data.shape.eval()
     _validate_data_shape(data_shape, n_obs, obs_coords)

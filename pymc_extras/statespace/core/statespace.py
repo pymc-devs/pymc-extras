@@ -70,6 +70,7 @@ from pymc_extras.statespace.utils.constants import (
 from pymc_extras.statespace.utils.data_tools import (
     add_data_to_active_model,
     prepare_data_for_pymc,
+    reorder_columns_to_match_states,
     update_data_in_active_model,
 )
 
@@ -1046,7 +1047,8 @@ class PyMCStateSpace:
         ----------
         data : numpy array, pandas DataFrame, or pytensor tensor
             The observed data used to fit the state space model. It can be a NumPy array, a Pandas DataFrame,
-            or a Pytensor tensor variable.
+            or a Pytensor tensor variable. DataFrame columns are matched to the observed states by name when the two
+            sets of names are the same, and by position otherwise.
         loglikelihood_burn : int, optional
             Number of initial periods the Kalman filter runs through without adding them to the log-likelihood, as
             in statsmodels. Every later period is still scored conditional on them. Defaults to 0.
@@ -1055,7 +1057,7 @@ class PyMCStateSpace:
 
         obs_coords = pm_mod.coords.get(OBS_STATE_DIM, None)
         filled_values, index, missing = prepare_data_for_pymc(
-            data,
+            reorder_columns_to_match_states(data, self.observed_states),
             n_obs=self.ssm.k_endog,
             obs_coords=obs_coords,
             missing_fill_value=self.missing_fill_value,
