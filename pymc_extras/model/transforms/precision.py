@@ -9,6 +9,7 @@ import pytensor.tensor as pt
 from pymc.logprob.transforms import Transform
 from pymc.model.core import Model
 from pymc.model.fgraph import ModelValuedVar, fgraph_from_model, model_from_fgraph
+from pymc.model.transform.optimization import _extract_initial_values
 from pytensor.compile import SharedVariable
 from pytensor.compile.builders import construct_nominal_fgraph
 from pytensor.graph import Constant, FunctionGraph, Op, Variable
@@ -16,13 +17,21 @@ from pytensor.graph.op import HasInnerGraph
 from pytensor.graph.traversal import ancestors, io_toposort
 from pytensor.scalar import Cast, discrete_dtypes
 from pytensor.scan.op import Scan
+from pytensor.sparse.basic import Cast as SparseCast
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.type import TensorType
+from pytensor.xtensor.vectorization import XElemwise
 
 
 def _is_dtype(dtype, ref_dtype: str) -> bool:
     """Whether `dtype` (a dtype-like or alias such as "float") is `ref_dtype` or follows floatX."""
     return dtype is not None and (dtype == "floatX" or np.dtype(dtype).name == ref_dtype)
+
+
+def _copy_metadata(new: Variable, old: Variable) -> Variable:
+    # Tags such as `lower_triangular` enable rewrites that matter for precision
+    new.name, new.tag = old.name, copy.copy(old.tag)
+    return new
 
 
 def _cast_root(var: Variable, from_dtype: str, to_dtype: str) -> Variable:
@@ -31,17 +40,18 @@ def _cast_root(var: Variable, from_dtype: str, to_dtype: str) -> Variable:
         return var
     new_type = var.type.clone(dtype=to_dtype)
     if isinstance(var, Constant):
-        return new_type.make_constant(var.data.astype(to_dtype), name=var.name)
-    if isinstance(var, SharedVariable):
-        value = var.get_value(borrow=False).astype(to_dtype)
-        return type(var)(type=new_type, value=value, strict=False, name=var.name)
-    return new_type(name=var.name)
+        new = new_type.make_constant(var.data.astype(to_dtype))
+    elif isinstance(var, SharedVariable):
+        value = var.get_value(borrow=True).astype(to_dtype)
+        new = type(var)(type=new_type, value=value, strict=False)
+    else:
+        new = new_type()
+    return _copy_metadata(new, var)
 
 
 def _restore_static_shape(new: Variable, old: Variable) -> Variable:
     if isinstance(new.type, TensorType) and new.type.shape != old.type.shape:
-        new = pt.specify_shape(new, old.type.shape)
-        new.name = old.name
+        new = _copy_metadata(pt.specify_shape(new, old.type.shape), old)
     return new
 
 
@@ -75,7 +85,7 @@ def _cast_op(op: Op, from_dtype: str, to_dtype: str) -> Op:
             kwargs = ("mode", "truncate_gradient", "name", "profile", "allow_gc", "strict")
             op = Scan(inner_ins, inner_outs, op.info, **{k: getattr(op, k) for k in kwargs})
         else:
-            op = op.clone_with_inner_graph(construct_nominal_fgraph(inner_ins, inner_outs))  # type: ignore[attr-defined]
+            op = op.clone_with_inner_graph(construct_nominal_fgraph(inner_ins, inner_outs))
     elif changes:
         op = copy.copy(op)
     vars(op).update(changes)
@@ -94,7 +104,7 @@ class _CastedTransform(Transform):
         self.from_dtype = from_dtype
         self.to_dtype = to_dtype
         # Value variable names derive from the name
-        self.name, self.ndim_supp = transform.name, transform.ndim_supp  # type: ignore[attr-defined]
+        self.name, self.ndim_supp = transform.name, transform.ndim_supp
 
     def _converted(self, method: str, value, *inputs):
         out = getattr(self.transform, method)(value, *inputs)
@@ -113,13 +123,13 @@ class _CastedTransform(Transform):
 
 def _transform_keeps_dtype(transform: Transform, rv: Variable, value: Variable, dtype: str) -> bool:
     """Whether the transform's graphs on `rv`/`value` stay in `dtype`."""
-    inputs = rv.owner.inputs  # type: ignore[union-attr]
+    inputs = rv.owner.inputs
     outs = (
-        transform.forward(rv, *inputs),  # type: ignore[arg-type]
-        transform.backward(value, *inputs),  # type: ignore[arg-type]
-        transform.log_jac_det(value, *inputs),  # type: ignore[arg-type]
+        transform.forward(rv, *inputs),
+        transform.backward(value, *inputs),
+        transform.log_jac_det(value, *inputs),
     )
-    return all(out.type.dtype == dtype for out in outs)  # type: ignore[union-attr]
+    return all(out.type.dtype == dtype for out in outs)
 
 
 def _cast_graph_floats(
@@ -132,9 +142,6 @@ def _cast_graph_floats(
 
     The `frozen` variables are kept as they are, and the graph above them is not visited.
     """
-    # pytensor.sparse is heavy to import, so it is deferred to first use
-    from pytensor.sparse.basic import Cast as SparseCast
-
     memo: dict[Variable, Variable] = {var: var for var in frozen}
     ops: dict[Op, Op] = {}
 
@@ -149,7 +156,7 @@ def _cast_graph_floats(
     for node in io_toposort(frozen, outputs):
         op, new_inputs = node.op, [mapped(var) for var in node.inputs]
         if (
-            isinstance(op, Elemwise)
+            isinstance(op, Elemwise | XElemwise)
             and isinstance(op.scalar_op, Cast)
             and op.scalar_op.o_type.dtype == from_dtype
         ) or (isinstance(op, SparseCast) and op.out_type == from_dtype):
@@ -172,36 +179,28 @@ def _cast_graph_floats(
                     op.transform = transform
             new_outputs = op.make_node(*new_inputs).outputs
             if stale(new_outputs):
-                # Discrete inputs upcast `to_dtype` back to `from_dtype` (e.g. int32 * float32)
+                # Discrete inputs can give a `from_dtype` output (e.g. the log of an integer)
                 new_inputs = [
                     i.astype(to_dtype) if getattr(i.type, "dtype", None) in discrete_dtypes else i
                     for i in new_inputs
                 ]
                 new_outputs = op.make_node(*new_inputs).outputs
         if stale(new_outputs):
-            out = next(out for out in outputs if node.outputs[0] in ancestors([out]))
+            out = next(o for o in outputs if not set(node.outputs).isdisjoint(ancestors([o])))
             raise NotImplementedError(
                 f"Cannot convert {node.outputs[0]} (in the graph of {out}) to {to_dtype}: "
                 f"{op} outputs {from_dtype} regardless of its inputs. "
                 "Replace it by an operation that follows the dtype of its inputs."
             )
         for old, new in zip(node.outputs, new_outputs, strict=True):
-            new.name = old.name
-            memo[old] = new
+            # Redirecting a cast returns the input itself if it already is `to_dtype`
+            memo[old] = new if new in new_inputs else _copy_metadata(new, old)
 
     return [mapped(out) for out in outputs]
 
 
 def _cast_model_floats(model: Model, from_dtype: str, to_dtype: str) -> Model:
-    initial_values = {
-        rv.name: iv for rv, iv in model.rvs_to_initial_values.items() if iv is not None
-    }
-    for name, initval in initial_values.items():
-        if isinstance(initval, Variable) and not isinstance(initval, Constant):
-            raise NotImplementedError(
-                f"{name} has a symbolic initial value, which cannot be transplanted onto the "
-                "new model. Only strategy strings and constant initial values are supported."
-            )
+    initial_values = _extract_initial_values(model)
     # fgraph_from_model rejects initial values, so they are cleared for the round-trip
     saved_initial_values = dict(model.rvs_to_initial_values)
     try:
@@ -213,9 +212,13 @@ def _cast_model_floats(model: Model, from_dtype: str, to_dtype: str) -> Model:
 
     # Dtype aliases and transform graphs follow floatX
     with pytensor.config.change_flags(floatX=to_dtype):
-        new_outputs = _cast_graph_floats(fg.outputs, from_dtype, to_dtype)
-    new_fg = FunctionGraph(outputs=new_outputs, clone=False)
-    new_fg._coords, new_fg._dim_lengths = fg._coords, fg._dim_lengths  # type: ignore[attr-defined]
+        new_vars = _cast_graph_floats(
+            [*fg.outputs, *fg._dim_lengths.values()], from_dtype, to_dtype
+        )
+    n_outs = len(fg.outputs)
+    new_fg = FunctionGraph(outputs=new_vars[:n_outs], clone=False)
+    new_fg._coords = fg._coords
+    new_fg._dim_lengths = dict(zip(fg._dim_lengths, new_vars[n_outs:], strict=True))
     new_model = model_from_fgraph(new_fg, mutate_fgraph=True)
     for name, initval in initial_values.items():
         if isinstance(initval, np.ndarray) and initval.dtype.kind == "f":
@@ -233,13 +236,39 @@ def model_to_float32(model: Model) -> Model:
     boolean and RNG variables are unaffected. Explicit `.astype("float64")` casts are
     redirected to float32.
 
-    This can speed up sampling at the cost of precision — most on GPUs and for
+    This can speed up sampling at the cost of precision, most on GPUs and for
     compute-bound models; on CPU backends gains depend on how memory- and
     BLAS-bound the model's logp is.
 
-    The new model must be compiled and sampled under ``floatX="float32"``, otherwise
-    initial points are float64 and `pm.sample` raises.
+    Parameters
+    ----------
+    model : Model
+        The model to convert. It is not modified.
 
+    Returns
+    -------
+    Model
+        A new model in float32. It must be compiled and sampled under ``floatX="float32"``:
+        `pm.sample` raises otherwise, because it draws the initial jitter in ``floatX``.
+
+    Raises
+    ------
+    NotImplementedError
+        If an operation outputs float64 regardless of the dtype of its inputs, or a
+        variable has a symbolic initial value.
+
+    Notes
+    -----
+    Only the model graph is converted. Graphs built from it afterwards (logp, initial
+    point) are as float32 as those of a model created under ``floatX="float32"``.
+
+    ``pm.set_data`` casts new values to ``floatX``, so it also needs ``floatX="float32"``.
+
+    Constant and strategy-string initial values are preserved (arrays are cast);
+    symbolic initial values are not supported.
+
+    Examples
+    --------
     .. code-block:: python
 
         import pymc as pm
@@ -252,29 +281,8 @@ def model_to_float32(model: Model) -> Model:
             beta = pm.Normal("beta")
             pm.Normal("y", mu=beta * x, sigma=1.0, observed=[1.0, 2.0, 3.0])
 
-        with pytensor.config.change_flags(floatX="float32"):
-            with model_to_float32(m):
-                idata = pm.sample()
-
-    Raises
-    ------
-    NotImplementedError
-        If an operation outputs float64 regardless of the dtype of its inputs, or a
-        variable has a symbolic initial value.
-
-    Notes
-    -----
-    Only the model graph is converted. Graphs built from it afterwards (logp, initial
-    point) are as float32 as those of a model created under ``floatX="float32"``, e.g.
-    the logp of `LKJCholeskyCov` still has float64 terms.
-
-    The logp of a float32 `ZeroSumNormal` is only correct in PyMC releases that include
-    pymc-devs/pymc#8464.
-
-    ``pm.set_data`` casts new values to ``floatX``, so it also needs ``floatX="float32"``.
-
-    Constant and strategy-string initial values are preserved (arrays are cast);
-    symbolic initial values are not supported.
+        with pytensor.config.change_flags(floatX="float32"), model_to_float32(m):
+            idata = pm.sample()
     """
     return _cast_model_floats(model, "float64", "float32")
 
@@ -284,6 +292,16 @@ def model_to_float64(model: Model) -> Model:
 
     The counterpart of :func:`model_to_float32`, see its docstring for details. It is not
     an exact inverse: data rounded to float32 stays rounded.
+
+    Parameters
+    ----------
+    model : Model
+        The model to convert. It is not modified.
+
+    Returns
+    -------
+    Model
+        A new model in float64.
     """
     return _cast_model_floats(model, "float32", "float64")
 
