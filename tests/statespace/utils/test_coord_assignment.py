@@ -143,6 +143,26 @@ def test_preprocessing_leaves_the_callers_data_unchanged():
     assert series.name is None
 
 
+@pytest.mark.parametrize("use_coords", [True, False], ids=["coords", "no_coords"])
+@pytest.mark.parametrize(
+    "columns, expected_row",
+    [(["a", "b"], [2.0, 1.0]), (["a", "z"], [1.0, 3.0])],
+    ids=["reordered", "unmatched_names"],
+)
+def test_dataframe_columns_follow_observed_states(columns, expected_row, use_coords):
+    index = pd.date_range("2020-01-01", periods=5, freq="D")
+    frame = pd.DataFrame({"a": 1.0, "b": 2.0, "z": 3.0}, index=index)[columns]
+    ss_mod = LevelTrend(order=1, observed_state_names=["b", "a"]).build(verbose=False)
+
+    with pm.Model(coords=ss_mod.coords if use_coords else None) as model:
+        for name, info in ss_mod.param_info.items():
+            pm.Deterministic(name, pt.ones(info["shape"]))
+        ss_mod.build_statespace_graph(frame)
+
+    np.testing.assert_allclose(model["data"].get_value(), np.tile(expected_row, (5, 1)))
+    assert list(frame.columns) == columns
+
+
 def make_model(index):
     n = len(index)
     a = pd.DataFrame(index=index, columns=["A", "B", "C", "D"], data=np.arange(n * 4).reshape(n, 4))
