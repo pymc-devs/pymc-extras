@@ -101,6 +101,7 @@ import copy
 import warnings
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from inspect import signature
 from numbers import Number
@@ -110,8 +111,6 @@ import numpy as np
 import pymc as pm
 import pytensor.tensor as pt
 
-from pydantic import InstanceOf, validate_call
-from pydantic.dataclasses import dataclass
 from pymc.distributions.shape_utils import Dims
 from pytensor.graph import Variable
 from pytensor.tensor import TensorVariable
@@ -878,7 +877,6 @@ class Prior:
     xdist usage.
     """
 
-    @validate_call
     def __init__(
         self,
         distribution: str,
@@ -889,10 +887,13 @@ class Prior:
         core_dims: Sequence[str] | str | None = (),
         **parameters,
     ) -> None:
+        if not isinstance(centered, bool | np.bool_):
+            raise TypeError(f"centered must be a bool, got {type(centered)}")
+
         self.distribution = distribution
         self.parameters = parameters
         self.dims = dims
-        self.centered = centered
+        self.centered = bool(centered)
         self.transform = transform
         if core_dims is None:
             core_dims = ()
@@ -901,6 +902,9 @@ class Prior:
         else:
             core_dims = tuple(core_dims)
         self.core_dims = core_dims
+
+        if not all(isinstance(dim, str) for dim in self.core_dims):
+            raise TypeError(f"core_dims must be a sequence of strings, got {self.core_dims!r}")
 
         self._checks()
 
@@ -913,6 +917,11 @@ class Prior:
     def distribution(self, distribution: str) -> None:
         if hasattr(self, "_distribution"):
             raise AttributeError("Can't change the distribution")
+
+        if not isinstance(distribution, str):
+            raise TypeError(
+                f"Input should be a valid string for the distribution name, got {type(distribution)}"
+            )
 
         self._distribution = distribution
         # Resolve the classes once so validation and variable creation agree
@@ -940,6 +949,9 @@ class Prior:
 
     @transform.setter
     def transform(self, transform: str | None) -> None:
+        if transform is not None and not isinstance(transform, str):
+            raise TypeError(f"Input should be a valid string for transform, got {type(transform)}")
+
         self._transform = transform
         if transform is not None:
             # Validate transform exists
@@ -960,6 +972,9 @@ class Prior:
             dims = (dims,)
         elif not isinstance(dims, tuple):
             dims = tuple(dims)
+
+        if not all(dim is None or isinstance(dim, str) for dim in dims):
+            raise TypeError(f"dims must be a sequence of strings, got {dims!r}")
 
         self._dims = dims
         self._param_dims_work()
@@ -1403,6 +1418,19 @@ class Prior:
             **kwargs,
         )
 
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Return the pydantic core schema so ``Prior`` works as a field type.
+
+        Lets ``Prior`` be used directly in pydantic models
+        (``beta: Prior``) without ``pymc_extras`` depending on pydantic:
+        the import happens only when a user actually builds a pydantic
+        schema. Values are validated as instances of ``Prior``.
+        """
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(cls)
+
     def constrain(self, lower: float, upper: float, mass: float = 0.95, kwargs=None) -> Prior:
         """Create a new prior with a given mass constrained within the given bounds.
 
@@ -1711,12 +1739,46 @@ class Censored:
 
     """
 
-    distribution: InstanceOf[Prior]
-    lower: float | InstanceOf[pt.TensorVariable] = -np.inf
-    upper: float | InstanceOf[pt.TensorVariable] = np.inf
+    distribution: Prior
+    lower: float | pt.TensorVariable = -np.inf
+    upper: float | pt.TensorVariable = np.inf
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Return the pydantic core schema so ``Censored`` works as a field type.
+
+        Same approach as ``Prior``: values are validated as instances of
+        ``Censored``, without ``pymc_extras`` depending on pydantic. The
+        import happens only when a user actually builds a pydantic schema.
+        """
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(cls)
 
     def __post_init__(self) -> None:
         """Check validity at initialization."""
+        if not isinstance(self.distribution, Prior):
+            raise TypeError(
+                f"Expected a Prior instance for 'distribution', got {type(self.distribution)}"
+            )
+
+        for name in ("lower", "upper"):
+            value = getattr(self, name)
+            if isinstance(value, TensorVariable):
+                continue
+
+            if isinstance(value, Number):
+                setattr(self, name, float(value))
+                continue
+
+            # 0-d arrays and DataArrays are scalar bounds, as on main where
+            # pydantic accepted e.g. ``lower=da.min()``.
+            if getattr(value, "ndim", None) == 0:
+                setattr(self, name, float(value))
+                continue
+
+            raise TypeError(f"Expected a float or TensorVariable for {name!r}, got {type(value)}")
+
         if not self.distribution.centered:
             raise ValueError(
                 "Censored distribution must be centered so that .dist() API can be used on distribution."

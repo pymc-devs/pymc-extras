@@ -15,7 +15,6 @@ import scipy.stats
 import xarray as xr
 
 from preliz.distributions import distributions as preliz_distributions
-from pydantic import ValidationError
 from pymc.model_graph import fast_eval
 from xarray import DataArray
 
@@ -724,7 +723,7 @@ def test_cant_reset_distribution() -> None:
 
 
 def test_nonstring_distribution() -> None:
-    with pytest.raises(ValidationError, match=r".*Input should be a valid string.*"):
+    with pytest.raises(TypeError, match=r".*Input should be a valid string.*"):
         Prior(pm.Normal)
 
 
@@ -735,7 +734,7 @@ def test_change_the_transform() -> None:
 
 
 def test_nonstring_transform() -> None:
-    with pytest.raises(ValidationError, match=r".*Input should be a valid string.*"):
+    with pytest.raises(TypeError, match=r".*Input should be a valid string.*"):
         Prior("Normal", transform=pm.math.log)
 
 
@@ -1823,3 +1822,119 @@ class TestXDist:
         ip = m.initial_point()
         with pytensor.config.change_flags(mode="FAST_COMPILE"):
             assert m.compile_logp()(ip) == ref_m.compile_logp()(ip)
+
+
+class TestPydanticIntegration:
+    """Prior works as a field type in pydantic models without importing pydantic."""
+
+    def test_prior_as_pydantic_field(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel
+
+        class MyParameters(BaseModel):
+            beta: Prior
+            gamma: Prior
+
+        model = MyParameters(beta=Prior("Normal"), gamma=Prior("Normal"))
+        assert isinstance(model.beta, Prior)
+        assert isinstance(model.gamma, Prior)
+
+    def test_prior_as_pydantic_field_rejects_non_prior(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel, ValidationError
+
+        class MyParameters(BaseModel):
+            beta: Prior
+
+        with pytest.raises(ValidationError, match=r".*Input should be an instance of Prior.*"):
+            MyParameters.model_validate({"beta": {"dist": "Normal"}})
+
+    def test_censored_as_pydantic_field(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel
+
+        class MyParameters(BaseModel):
+            x: Censored
+
+        model = MyParameters(x=Censored(Prior("Normal"), lower=0))
+        assert isinstance(model.x, Censored)
+        assert model.x.lower == 0.0
+
+    def test_censored_as_pydantic_field_rejects_non_censored(self) -> None:
+        pytest.importorskip("pydantic")
+
+        from pydantic import BaseModel, ValidationError
+
+        class MyParameters(BaseModel):
+            x: Censored
+
+        with pytest.raises(ValidationError, match=r".*Input should be an instance of Censored.*"):
+            MyParameters.model_validate({"x": {"dist": "Normal"}})
+
+
+class TestConstructionChecks:
+    """Validation that was done by pydantic on main, restored in the constructor."""
+
+    def test_nonbool_centered(self) -> None:
+        with pytest.raises(TypeError, match=r".*centered must be a bool.*"):
+            Prior("Normal", centered="yes")
+
+    def test_nonstring_core_dims(self) -> None:
+        with pytest.raises(TypeError, match=r".*core_dims must be a sequence of strings.*"):
+            Prior("Normal", core_dims=("channel", 1))
+
+    def test_nonstring_dims_entries(self) -> None:
+        with pytest.raises(TypeError, match=r".*dims must be a sequence of strings.*"):
+            Prior("Normal", dims=("channel", 1))
+
+    def test_dims_none_entry_is_legal(self) -> None:
+        """dims=(None,) was accepted on main and stays legal."""
+        prior = Prior("Normal", dims=(None,))
+
+        assert prior.dims == (None,)
+
+
+class TestCensoredTypes:
+    def test_censored_rejects_non_prior_distribution(self) -> None:
+        with pytest.raises(TypeError, match="Expected a Prior instance for 'distribution'"):
+            Censored("Normal", lower=0)
+
+    @pytest.mark.parametrize("bound", ["lower", "upper"], ids=["lower", "upper"])
+    def test_censored_rejects_bad_bound_type(self, bound) -> None:
+        with pytest.raises(TypeError, match=f"Expected a float or TensorVariable for {bound!r}"):
+            Censored(Prior("Normal"), **{bound: "zero"})
+
+    @pytest.mark.parametrize(
+        "bound",
+        ["lower", "upper"],
+        ids=["lower", "upper"],
+    )
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        ((np.array(0.0), 0.0), (np.array(5.0), 5.0), (DataArray(2.0), 2.0)),
+        ids=["np-0d-array", "np-0d-array-nonzero", "xr-0d-dataarray"],
+    )
+    def test_censored_accepts_0d_array_bounds(self, bound, value, expected) -> None:
+        """0-d arrays are scalar bounds, accepted on main (e.g. lower=da.min())."""
+        censored = Censored(Prior("Normal"), **{bound: value})
+
+        assert getattr(censored, bound) == expected
+
+    def test_censored_rejects_1d_array_bound(self) -> None:
+        with pytest.raises(TypeError, match="Expected a float or TensorVariable for 'lower'"):
+            Censored(Prior("Normal"), lower=np.array([0.0, 1.0]))
+
+    @pytest.mark.parametrize(
+        ("lower", "expected"),
+        ((0, 0.0), (np.float32(0), 0.0), (True, 1.0)),
+        ids=["int", "np-float32", "bool"],
+    )
+    def test_censored_coerces_numeric_lower_to_float(self, lower, expected) -> None:
+        """Numeric bounds are coerced to float, as pydantic did before."""
+        censored = Censored(Prior("Normal"), lower=lower)
+
+        assert censored.lower == expected
+        assert type(censored.lower) is float
