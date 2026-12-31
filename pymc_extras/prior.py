@@ -973,6 +973,9 @@ class Prior:
         elif not isinstance(dims, tuple):
             dims = tuple(dims)
 
+        if not all(dim is None or isinstance(dim, str) for dim in dims):
+            raise TypeError(f"dims must be a sequence of strings, got {dims!r}")
+
         self._dims = dims
         self._param_dims_work()
         self._unique_dims()
@@ -1428,14 +1431,6 @@ class Prior:
 
         return core_schema.is_instance_schema(cls)
 
-    @classmethod
-    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Any:
-        """Return the JSON schema for ``Prior`` fields.
-
-        Matches the ``to_dict`` / ``from_dict`` mapping form of a prior.
-        """
-        return {"type": "object"}
-
     def constrain(self, lower: float, upper: float, mass: float = 0.95, kwargs=None) -> Prior:
         """Create a new prior with a given mass constrained within the given bounds.
 
@@ -1748,6 +1743,18 @@ class Censored:
     lower: float | pt.TensorVariable = -np.inf
     upper: float | pt.TensorVariable = np.inf
 
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Return the pydantic core schema so ``Censored`` works as a field type.
+
+        Same approach as ``Prior``: values are validated as instances of
+        ``Censored``, without ``pymc_extras`` depending on pydantic. The
+        import happens only when a user actually builds a pydantic schema.
+        """
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(cls)
+
     def __post_init__(self) -> None:
         """Check validity at initialization."""
         if not isinstance(self.distribution, Prior):
@@ -1757,15 +1764,20 @@ class Censored:
 
         for name in ("lower", "upper"):
             value = getattr(self, name)
-            if isinstance(value, Variable):
+            if isinstance(value, TensorVariable):
                 continue
 
-            if not isinstance(value, Number):
-                raise TypeError(
-                    f"Expected a float or TensorVariable for {name!r}, got {type(value)}"
-                )
+            if isinstance(value, Number):
+                setattr(self, name, float(value))
+                continue
 
-            setattr(self, name, float(value))
+            # 0-d arrays and DataArrays are scalar bounds, as on main where
+            # pydantic accepted e.g. ``lower=da.min()``.
+            if getattr(value, "ndim", None) == 0:
+                setattr(self, name, float(value))
+                continue
+
+            raise TypeError(f"Expected a float or TensorVariable for {name!r}, got {type(value)}")
 
         if not self.distribution.centered:
             raise ValueError(

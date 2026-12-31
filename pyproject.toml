@@ -56,6 +56,7 @@ dev = [
   "dask[all]",
   "blackjax>=0.12,<2.0",
   "statsmodels",
+  "pydantic>=2.0.0,<3.0",
 ]
 docs = [
   "nbsphinx>=0.4.2,<1.0",
