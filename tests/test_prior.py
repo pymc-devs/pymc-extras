@@ -525,7 +525,7 @@ def test_sample_prior_deprecated_alias() -> None:
     var = Prior("Normal", dims="channel")
     coords = {"channel": ["A", "B", "C"]}
 
-    with pytest.warns(DeprecationWarning, match="use `sample` instead"):
+    with pytest.warns(FutureWarning, match="use `sample` instead"):
         prior = var.sample_prior(coords=coords, draws=25)
 
     assert isinstance(prior, xr.Dataset)
@@ -1053,7 +1053,7 @@ def test_zsn_non_centered() -> None:
 
 
 class TestCustomClass:
-    def test_sample_arbitrary_no_name(self) -> None:
+    def test_sample_prior_arbitrary_no_name(self) -> None:
         class ArbitraryWithoutName:
             def __init__(self, dims: str | tuple[str, ...]) -> None:
                 self.dims = dims
@@ -1111,7 +1111,7 @@ class TestCustomClass:
         var_mu = model["var_mu"]
         assert fast_eval(var_mu).shape == (len(coords["channel"]),)
 
-    def test_arbitrary_class_sample(self) -> None:
+    def test_arbitrary_class_sample_prior(self) -> None:
         class Arbitrary:
             def __init__(self, dims: str | tuple[str, ...]) -> None:
                 self.dims = dims
@@ -1258,7 +1258,7 @@ class TestScaled:
         assert "scaled_var_unscaled_mu" in model
         assert "scaled_var_unscaled_sigma" in model
 
-    def test_scaled_sample(self) -> None:
+    def test_scaled_sample_prior(self) -> None:
         """Test that sample_prior works with the Scaled class."""
         normal = Prior("Normal", dims="channel")
         scaled = Scaled(normal, factor=2.0)
@@ -1421,7 +1421,7 @@ class TestCensored:
         censored_normal = Censored(normal, lower=0)
 
         coords = {"channel": ["A", "B", "C"]}
-        with pytest.warns(DeprecationWarning, match="use `sample` instead"):
+        with pytest.warns(FutureWarning, match="use `sample` instead"):
             prior = censored_normal.sample_prior(coords=coords, draws=25)
 
         assert isinstance(prior, xr.Dataset)

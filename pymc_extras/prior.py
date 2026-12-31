@@ -1572,7 +1572,7 @@ class Prior:
         warnings.warn(
             "The `sample_prior` method is deprecated, use `sample` instead. `sample_prior` "
             "will be removed in a future version.",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         return self.sample(
@@ -1829,7 +1829,7 @@ class Censored:
             The coordinates for the variable, by default None.
             Only required if the dims are specified.
         name : str, optional
-            The name of the variable, by default "var".
+            The name of the variable, by default "variable".
         sample_prior_predictive_kwargs : dict
             Additional arguments to pass to `pm.sample_prior_predictive`.
 
@@ -1874,7 +1874,7 @@ class Censored:
             The coordinates for the variable, by default None.
             Only required if the dims are specified.
         name : str, optional
-            The name of the variable, by default "var".
+            The name of the variable, by default "variable".
         sample_prior_predictive_kwargs : dict
             Additional arguments to pass to `pm.sample_prior_predictive`.
 
@@ -1887,7 +1887,7 @@ class Censored:
         warnings.warn(
             "The `sample_prior` method is deprecated, use `sample` instead. `sample_prior` "
             "will be removed in a future version.",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         return self.sample(
