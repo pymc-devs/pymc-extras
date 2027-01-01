@@ -141,12 +141,18 @@ class TestModelToFloat32:
             pm.MvNormal("x", mu=np.zeros(2), chol=chol)
         assert_logp_converted(m, model_to_float32(m))
 
-    def test_redundant_cast_keeps_input_tag(self):
-        with Model() as m:
-            chol = Data("chol", np.eye(2)).astype("float32")
+    def test_redundant_cast_is_separate_variable(self):
+        with Model(coords={"g": range(3)}) as m:
+            chol = Data("chol", np.array([[1.0, 0.0], [1.0, 1e-4]])).astype("float32")
             pm.MvNormal("x", mu=np.zeros(2), chol=chol)
-            Deterministic("det", chol.astype("float64"))  # `chol` once converted
-        assert model_to_float32(m)["det"].tag.lower_triangular
+            Deterministic("det", chol)
+            Deterministic("det_cast", chol.astype("float64"))
+            z = pmd.Normal("z", dims="g").astype("float32")
+            pmd.Deterministic("xdet", z)
+            pmd.Deterministic("xdet_cast", z.astype("float64"))
+        m32 = model_to_float32(m)
+        assert {det.name for det in m32.deterministics} == {"det", "det_cast", "xdet", "xdet_cast"}
+        assert_logp_converted(m, m32)
 
     def test_integer_data(self):
         with Model() as m:

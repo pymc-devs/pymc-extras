@@ -161,7 +161,9 @@ def _cast_graph_floats(
             and op.scalar_op.o_type.dtype == from_dtype
         ) or (isinstance(op, SparseCast) and op.out_type == from_dtype):
             # Redirect explicit casts (e.g. `x.astype("float64")`)
-            new_outputs = [new_inputs[0].astype(to_dtype)]
+            new = new_inputs[0].astype(to_dtype)
+            # A redundant cast returns its input, which must stay a separate variable
+            new_outputs = [new.copy() if new is new_inputs[0] else new]
         else:
             if op not in ops:
                 ops[op] = _cast_op(op, from_dtype, to_dtype)
@@ -193,8 +195,7 @@ def _cast_graph_floats(
                 "Replace it by an operation that follows the dtype of its inputs."
             )
         for old, new in zip(node.outputs, new_outputs, strict=True):
-            # Redirecting a cast returns the input itself if it already is `to_dtype`
-            memo[old] = new if new in new_inputs else _copy_metadata(new, old)
+            memo[old] = _copy_metadata(new, old)
 
     return [mapped(out) for out in outputs]
 
