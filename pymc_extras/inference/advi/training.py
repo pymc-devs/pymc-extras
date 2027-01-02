@@ -1,7 +1,7 @@
 import time
 import warnings
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -735,3 +735,80 @@ class Trainer(WithMemoization):
         idata = add_fit_stats_to_inference_data(idata=idata, loss_history=state.loss_history)
 
         return idata
+
+    def sample_posterior_predictive(
+        self,
+        posterior: DataTree,
+        data: Iterable[dict[str, Any]] | dict[str, Any] | None = None,
+        *,
+        random_seed=None,
+        model: Model | None = None,
+        progressbar: bool = False,
+        **kwargs,
+    ) -> Iterator[DataTree]:
+        """Return an iterator of posterior predictive samples, one per data batch.
+
+        The posterior draws are supplied explicitly, generally as the output of
+        :meth:`sample_posterior`, and condition every batch. This keeps the posterior
+        independent of the streamed data, just as it is for a conventional posterior
+        predictive check.
+
+        Each batch is applied to the model before it is predicted. A batch may contain
+        ``pm.Data`` variables or observation names the trainer previously bound to
+        shared variables. A data iterator is consumed lazily; the method stops yielding
+        when it runs out. Passing ``None`` yields a single in-sample posterior predictive
+        sample from the model's current data.
+
+        Parameters
+        ----------
+        posterior : DataTree
+            Posterior draws to condition the predictions on, typically the result of
+            :meth:`sample_posterior`.
+        data : iterable of dict, dict, or None, optional
+            Batches to predict, each a dictionary mapping variable names to data. A
+            single dictionary is treated as one batch. If None, one batch is generated
+            from the data currently on the model.
+        random_seed : optional
+            Seed for the posterior predictive draws.
+        model : Model, optional
+            Model to predict with. An explicit model takes precedence over any model the
+            trainer bound to a data stream; otherwise that model or the active model
+            context is used.
+        progressbar : bool, optional
+            Whether to display a progress bar for each batch, by default False.
+        **kwargs
+            Additional keyword arguments passed to
+            :func:`pymc.sample_posterior_predictive`, such as ``var_names``,
+            ``sample_vars``, or ``predictions``.
+
+        Returns
+        -------
+        Iterator of DataTree
+            Posterior predictive samples for one batch at a time. With
+            ``predictions=True`` the samples are in the ``predictions`` group; otherwise
+            they are in ``posterior_predictive``.
+        """
+        if model is not None:
+            model = modelcontext(model)
+        elif self._fit_model is not None:
+            model = self._fit_model
+        else:
+            model = modelcontext(model)
+
+        batches = (data,) if data is None or isinstance(data, dict) else data
+        if "compile_kwargs" not in kwargs and "backend" not in kwargs:
+            kwargs["compile_kwargs"] = self.compile_kwargs
+
+        def predictions():
+            for batch in batches:
+                if batch is not None:
+                    self._apply_batch(model, batch)
+                yield pm.sample_posterior_predictive(
+                    posterior,
+                    model=model,
+                    random_seed=random_seed,
+                    progressbar=progressbar,
+                    **kwargs,
+                )
+
+        return predictions()
