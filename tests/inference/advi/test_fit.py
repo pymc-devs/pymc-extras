@@ -2,6 +2,7 @@ import numpy as np
 import pymc as pm
 import pytensor.tensor as pt
 import pytest
+import xarray as xr
 
 from pytensor_ml.optim import (
     adam,
@@ -12,9 +13,16 @@ from pytensor_ml.optim import (
     rmsprop,
     sgd,
 )
+from xarray import DataTree
 
 from pymc_extras.inference.advi import Trainer, default_optimizer, fit_advi
 from pymc_extras.inference.advi.autoguide import AutoDiagonalNormal, AutoGuideModel
+
+
+@pytest.fixture(scope="session")
+def rng():
+    seed = sum(map(ord, "advi"))
+    return np.random.default_rng(seed)
 
 
 @pytest.fixture
@@ -558,3 +566,82 @@ def test_sample_posterior_with_explicit_model_after_streaming():
     np.testing.assert_allclose(theta_draws.mean(), 1.0, atol=0.15)
     # The user's model is untouched
     assert "y" not in [rv.name for rv in model.observed_RVs]
+
+
+def test_sample_posterior_predictive_batches(rng):
+    with pm.Model() as model:
+        x = pm.Data("x", np.ones(8))
+        theta = pm.Normal("theta", 0, 10)
+        pm.Normal("y", theta * x, 1, observed=rng.normal(2.0, 1.0, size=8))
+
+    trainer = Trainer(random_seed=0)
+    with model:
+        trainer.fit(500, random_seed=1)
+        posterior = trainer.sample_posterior(100, random_seed=2)
+        batches = [{"x": np.ones(8)}, {"x": np.full(8, 2.0)}]
+        idatas = list(trainer.sample_posterior_predictive(posterior, batches, random_seed=3))
+
+    assert len(idatas) == 2
+    means = []
+    for idata in idatas:
+        assert "/posterior_predictive" in idata.groups
+        y = idata["posterior_predictive"].dataset["y"]
+        assert y.shape == (1, 100, 8)
+        means.append(y.mean(("chain", "draw")).values)
+
+    theta_mean = posterior["posterior"].dataset["theta"].values.mean()
+    np.testing.assert_allclose(means[0], np.full(8, theta_mean), atol=0.3)
+    np.testing.assert_allclose(means[1], np.full(8, 2 * theta_mean), atol=0.3)
+    np.testing.assert_array_equal(model["x"].get_value(), np.full(8, 2.0))
+
+
+def test_sample_posterior_predictive_streaming(rng):
+    def batches():
+        while True:
+            x = rng.uniform(0.5, 1.5, size=6)
+            yield {"x": x, "y": 2.0 * x + rng.normal(size=6)}
+
+    with pm.Model() as model:
+        x = pm.Data("x", np.ones(6))
+        theta = pm.Normal("theta", 0, 10)
+        pm.Normal("y", theta * x, 1, shape=(6,))
+
+    trainer = Trainer(random_seed=0)
+    with model:
+        trainer.fit(500, batches(), observeds=["y"], random_seed=1)
+        posterior = trainer.sample_posterior(100, random_seed=2)
+        idata = next(
+            trainer.sample_posterior_predictive(posterior, {"x": np.full(6, 3.0)}, random_seed=3)
+        )
+
+    y = idata["posterior_predictive"].dataset["y"]
+    assert y.shape == (1, 100, 6)
+    theta_mean = posterior["posterior"].dataset["theta"].values.mean()
+    np.testing.assert_allclose(
+        y.mean(("chain", "draw")).values, np.full(6, 3.0 * theta_mean), atol=0.3
+    )
+
+
+def test_sample_posterior_predictive_without_fit():
+    with pm.Model() as model:
+        x = pm.Data("x", np.ones(3))
+        theta = pm.Normal("theta", 0, 1)
+        pm.Normal("y", theta * x, 1, observed=np.zeros(3))
+
+    posterior = DataTree.from_dict(
+        {
+            "posterior": xr.Dataset(
+                {"theta": (("chain", "draw"), np.full((1, 100), 2.0))},
+                coords={"chain": [0], "draw": np.arange(100)},
+            )
+        }
+    )
+
+    idata = next(
+        Trainer().sample_posterior_predictive(
+            posterior, {"x": np.full(3, 3.0)}, model=model, random_seed=1
+        )
+    )
+    y = idata["posterior_predictive"].dataset["y"]
+    assert y.shape == (1, 100, 3)
+    np.testing.assert_allclose(y.mean(("chain", "draw")).values, np.full(3, 6.0), atol=0.5)
